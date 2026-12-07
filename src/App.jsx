@@ -423,6 +423,7 @@ export default function App() {
           setDraft((d) => ({ ...d, usage: ev }));
           break;
         case 'model_info':
+          if (ev.provider) setModelProvider(ev.provider);
           if (ev.model) setCurrentModel(ev.model);
           break;
         case 'models':
