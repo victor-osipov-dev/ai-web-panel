@@ -475,9 +475,8 @@ async function handleCommand(msg) {
         break;
       }
       case 'attach':
-        await client.attachSession(args.sessionId);
+        result = await client.attachSession(args.sessionId);
         watchSession(args.sessionId);
-        result = { ok: true };
         break;
       case 'detach':
         await client.detachSession(args.sessionId);
@@ -494,21 +493,30 @@ async function handleCommand(msg) {
         result = await client.cancel(args.sessionId);
         break;
       case 'models': {
+        const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
         let listed = null;
-        try {
-          listed = await client.listModels(args.sessionId);
-        } catch {
-          // The daemon occasionally refuses to build its catalog while
-          // providers are refreshing; runtime routes are still usable.
+        let listedError = null;
+        for (let attempt = 0; attempt < 3 && !listed; attempt += 1) {
+          try {
+            listed = await client.listModels(args.sessionId);
+          } catch (e) {
+            // The daemon occasionally refuses to build its catalog while
+            // providers are refreshing; retry briefly, then use routes.
+            listedError = e;
+            if (attempt < 2) await pause(300 * (attempt + 1));
+          }
         }
         let runtime = null;
-        try {
-          runtime = await client.getRuntimeInfo(args.sessionId);
-        } catch {
-          // The daemon may be rebuilding its catalog; the listed models are
-          // still useful, so do not fail the whole request.
+        for (let attempt = 0; attempt < 2 && !runtime; attempt += 1) {
+          try {
+            runtime = await client.getRuntimeInfo(args.sessionId);
+          } catch {
+            // The daemon may be rebuilding its catalog; the listed models are
+            // still useful, so do not fail the whole request.
+            if (attempt < 1) await pause(300);
+          }
         }
-        if (!listed && !runtime) throw new Error('model catalog unavailable');
+        if (!listed && !runtime) throw listedError || new Error('model catalog unavailable');
         const current = listed?.current || runtime?.model || '';
         const byId = new Map();
         for (const rt of runtime?.routes || []) {

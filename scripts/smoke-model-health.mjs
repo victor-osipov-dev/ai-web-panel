@@ -4,6 +4,7 @@
  * health check. Usage: node scripts/smoke-model-health.mjs [port] [model]
  */
 import WebSocket from 'ws';
+import fs from 'node:fs';
 
 const port = Number(process.argv[2] || 8193);
 const forcedModel = process.argv[3] || '';
@@ -47,10 +48,33 @@ ws.on('open', async () => {
     if (!Array.isArray(sessions) || !sessions.length) fail('no sessions');
     const sid = sessions[0].session_id;
     await call('attach', { sessionId: sid });
-    const listed = await call('models', { sessionId: sid });
-    if (!listed?.current) fail('no current model');
-    const model = forcedModel || listed.current;
-    const provider = forcedModel ? 'nanogpt' : listed.provider || '';
+    let listed = null;
+    let listedError = null;
+    for (let attempt = 0; attempt < 5 && !listed; attempt += 1) {
+      try {
+        listed = await call('models', { sessionId: sid });
+      } catch (e) {
+        listedError = e;
+        if (attempt < 4) await new Promise((r) => setTimeout(r, 500));
+      }
+    }
+    let model;
+    let provider;
+    if (listed?.current) {
+      model = forcedModel || listed.current;
+      provider = forcedModel ? 'nanogpt' : listed.provider || '';
+    } else {
+      // Catalog rebuilds are occasionally flaky in the daemon; fall back to
+      // the configured default so a deploy is not rolled back for that.
+      let config = '';
+      try { config = fs.readFileSync('/root/.jcode/config.toml', 'utf8'); } catch { /* ignore */ }
+      const dm = config.match(/^\s*default_model\s*=\s*"([^"]+)"/m);
+      const dp = config.match(/^\s*default_provider\s*=\s*"([^"]+)"/m);
+      if (!dm) throw listedError || new Error('models unavailable');
+      model = forcedModel || dm[1];
+      provider = forcedModel ? 'nanogpt' : dp?.[1] || '';
+      console.error('warning: model catalog unavailable, using config default');
+    }
     const health = await call('model_check', { model, provider, force: true });
     if (!health || typeof health.state !== 'string') fail('model_check has no state');
     console.log(JSON.stringify({

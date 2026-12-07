@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
 const emptyDraft = () => ({ text: '', reasoning: '', tools: [], usage: null });
+const ACTIVE_SESSION_KEY = 'jcode.activeSession';
 
 function statusDot(result, checking) {
   if (checking) return 'wait';
@@ -30,7 +31,11 @@ function modelMeta(health, checking) {
   return 'н/д';
 }
 
-function renderBold(text) {
+function isBusyStatus(status) {
+  return /^(processing|busy|working|streaming|thinking|running)$/i.test(String(status || ''));
+}
+
+function renderBold(text, prefix = 'b') {
   const source = String(text ?? '');
   const parts = [];
   let pos = 0;
@@ -48,7 +53,7 @@ function renderBold(text) {
     }
     if (start > pos) parts.push(source.slice(pos, start));
     const bold = source.slice(start + 2, end);
-    if (bold) parts.push(<strong key={`b${key++}`}>{bold}</strong>);
+    if (bold) parts.push(<strong key={`${prefix}-${key++}`}>{bold}</strong>);
     else parts.push('****');
     pos = end + 2;
   }
@@ -56,7 +61,42 @@ function renderBold(text) {
 }
 
 function RichText({ text }) {
-  return <>{renderBold(text)}</>;
+  const source = String(text ?? '');
+  const nodes = [];
+  let pos = 0;
+  let block = 0;
+  let textBlock = 0;
+  while (pos <= source.length) {
+    const start = source.indexOf('```', pos);
+    if (start < 0) {
+      nodes.push(...renderBold(source.slice(pos), `t${textBlock++}`));
+      break;
+    }
+    const lineEnd = source.indexOf('\n', start + 3);
+    if (lineEnd < 0) {
+      nodes.push(...renderBold(source.slice(pos), `t${textBlock++}`));
+      break;
+    }
+    const close = source.indexOf('```', lineEnd + 1);
+    if (close < 0) {
+      nodes.push(...renderBold(source.slice(pos), `t${textBlock++}`));
+      break;
+    }
+    if (start > pos) nodes.push(...renderBold(source.slice(pos, start), `t${textBlock++}`));
+    const lang = source.slice(start + 3, lineEnd).trim().split(/\s+/)[0] || '';
+    const code = source.slice(lineEnd + 1, close).replace(/\n$/, '');
+    const lines = code ? code.split('\n').length : 0;
+    nodes.push(
+      <details className="code-block" key={`code-${block++}`}>
+        <summary>
+          {lang || 'код'} <span className="code-meta">{lines} стр.</span>
+        </summary>
+        <pre>{code}</pre>
+      </details>,
+    );
+    pos = close + 3;
+  }
+  return <>{nodes}</>;
 }
 
 function plainPreview(text, max = 90) {
@@ -315,6 +355,7 @@ export default function App() {
   const [modelChecking, setModelChecking] = useState({});
   const [permission, setPermission] = useState(null);
   const [status, setStatus] = useState('');
+  const [modelBusy, setModelBusy] = useState(false);
   const [notice, setNotice] = useState('');
   const [vpnModes, setVpnModes] = useState([]);
   const [vpnPort, setVpnPort] = useState(0);
@@ -370,8 +411,10 @@ export default function App() {
     try {
       const list = await call('list_sessions');
       setSessions(Array.isArray(list) ? list : []);
+      return Array.isArray(list) ? list : [];
     } catch (e) {
       setNotice(String(e.message || e));
+      return [];
     }
   }, [call]);
 
@@ -436,9 +479,16 @@ export default function App() {
       setDraft(emptyDraft());
       setHistory([]);
       setPermission(null);
+      setModelBusy(false);
       stickRef.current = true;
       try {
-        await call('attach', { sessionId: id });
+        const info = await call('attach', { sessionId: id });
+        setModelBusy(isBusyStatus(info?.status));
+        try {
+          localStorage.setItem(ACTIVE_SESSION_KEY, id);
+        } catch {
+          /* private mode or storage disabled */
+        }
         const h = await call('history', { sessionId: id });
         setHistory(Array.isArray(h) ? h : h?.messages || []);
         try {
@@ -462,8 +512,8 @@ export default function App() {
     const ws = new WebSocket(`${proto}//${location.host}/ws`);
     wsRef.current = ws;
 
-    ws.onopen = () => {
-      refreshSessions();
+    ws.onopen = async () => {
+      const list = await refreshSessions();
       call('vpn_modes')
         .then((r) => {
           setVpnModes(r?.modes || []);
@@ -471,6 +521,21 @@ export default function App() {
           runVpnCheck();
         })
         .catch(() => {});
+      let saved = '';
+      try {
+        saved = localStorage.getItem(ACTIVE_SESSION_KEY) || '';
+      } catch {
+        /* storage disabled */
+      }
+      if (saved && !activeRef.current && list.some((s) => s.session_id === saved)) {
+        openSession(saved);
+      } else if (saved && !list.some((s) => s.session_id === saved)) {
+        try {
+          localStorage.removeItem(ACTIVE_SESSION_KEY);
+        } catch {
+          /* ignore */
+        }
+      }
     };
     ws.onclose = () => setNotice('connection lost — reload the page');
     ws.onerror = () => setNotice('websocket error');
@@ -511,13 +576,23 @@ export default function App() {
         case 'history':
           setHistory(ev.messages || []);
           break;
+        case 'message_accepted':
+          setModelBusy(true);
+          break;
         case 'text_delta':
+          setModelBusy(true);
           setDraft((d) => ({ ...d, text: d.text + (ev.text || '') }));
           break;
         case 'reasoning_delta':
+          setModelBusy(true);
           setDraft((d) => ({ ...d, reasoning: d.reasoning + (ev.text || '') }));
           break;
+        case 'text_replace':
+          setModelBusy(true);
+          setDraft((d) => ({ ...d, text: ev.text || '' }));
+          break;
         case 'tool_start':
+          setModelBusy(true);
           setDraft((d) => ({
             ...d,
             tools: [...d.tools, { id: ev.call_id, name: ev.name, status: 'running', output: '' }],
@@ -549,6 +624,7 @@ export default function App() {
           break;
         case 'session_status':
           setStatus(ev.status || '');
+          setModelBusy(isBusyStatus(ev.status));
           break;
         case 'turn_done':
           setDraft((d) => {
@@ -561,10 +637,12 @@ export default function App() {
             return emptyDraft();
           });
           setStatus('');
+          setModelBusy(false);
           break;
         case 'turn_stopped':
           setStatus(ev.message || ev.reason || '');
           setDraft(emptyDraft());
+          setModelBusy(false);
           break;
         default:
           break;
@@ -575,13 +653,13 @@ export default function App() {
       ws.close();
       wsRef.current = null;
     };
-  }, [refreshSessions]);
+  }, [refreshSessions, openSession, runVpnCheck]);
 
   useEffect(() => {
     const el = chatRef.current;
     if (!el || !stickRef.current) return;
     el.scrollTop = el.scrollHeight;
-  }, [history, draft]);
+  }, [history, draft, modelBusy]);
 
   useEffect(() => {
     if (!notice) return;
@@ -675,6 +753,12 @@ export default function App() {
         setActiveId('');
         setHistory([]);
         setDraft(emptyDraft());
+        setModelBusy(false);
+        try {
+          localStorage.removeItem(ACTIVE_SESSION_KEY);
+        } catch {
+          /* ignore */
+        }
       }
       await refreshSessions();
     } catch (e) {
@@ -838,17 +922,29 @@ export default function App() {
             </div>
           ))}
 
-          {(draft.text || draft.reasoning || draft.tools.length > 0) && (
+          {(modelBusy || draft.text || draft.reasoning || draft.tools.length > 0) && (
             <div className="msg assistant live">
               <div className="role">агент</div>
-              {draft.reasoning && <details className="thinking" open><summary>размышление</summary><pre>{draft.reasoning}</pre></details>}
+              {modelBusy && (
+                <div className="activity">
+                  <span className="activity-dot" />
+                  {draft.tools.some((t) => t.status === 'running')
+                    ? 'выполняет инструмент…'
+                    : draft.text
+                      ? 'модель пишет ответ…'
+                      : 'модель думает…'}
+                </div>
+              )}
+              {draft.reasoning && <details className="thinking"><summary>размышление</summary><pre>{draft.reasoning}</pre></details>}
               {draft.tools.map((t, j) => (
-                <details key={j} className={'tool ' + t.status} open>
+                <details key={j} className={'tool ' + t.status}>
                   <summary>{t.status === 'running' ? '⋯' : '✓'} {t.name}</summary>
                   <pre>{String(t.output).slice(0, 4000)}</pre>
                 </details>
               ))}
-              <div className="content">{draft.text ? <RichText text={draft.text} /> : <span className="muted">…</span>}</div>
+              <div className="content">
+                {draft.text ? <RichText text={draft.text} /> : !modelBusy ? <span className="muted">…</span> : null}
+              </div>
               {draft.usage && (
                 <div className="usage">
                   in {draft.usage.input} · out {draft.usage.output} · cache {draft.usage.cache_read_input || 0}
