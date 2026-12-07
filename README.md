@@ -35,6 +35,7 @@ cd /root/forks/jcode-web
 npm run dev            # Vite dev-сервер
 npm run build          # собрать dist/ (164 КБ)
 systemctl restart jcode-web
+node scripts/smoke-model-health.mjs 8193   # ping, models и живая проверка модели
 ```
 
 - `src/App.jsx` — весь UI (сессии, чат, стриминг, инструменты, разрешения).
