@@ -122,6 +122,11 @@ select { background: #1a1e26; border: 1px solid #363d4c; border-radius: 6px; pad
   background: #161a21; border: 1px solid #363d4c; border-radius: 8px;
   box-shadow: 0 14px 36px #000a; padding: 6px;
 }
+.model-menu-head {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  padding: 2px 6px 6px; color: #7d8799; font-size: 11px; text-transform: uppercase; letter-spacing: .5px;
+}
+.model-menu-head button { padding: 4px 8px; font-size: 11px; }
 .model-search {
   width: 100%; background: #10131a; border: 1px solid #343b49; border-radius: 6px;
   padding: 7px 9px; outline: none; font-size: 14px;
@@ -138,6 +143,22 @@ select { background: #1a1e26; border: 1px solid #363d4c; border-radius: 6px; pad
 }
 .model-item:hover { background: #242b3a; }
 .model-item.active { color: #9db2ff; background: #1e2740; }
+.model-row { display: flex; align-items: center; gap: 2px; border-radius: 5px; }
+.model-row:hover { background: #242b3a; }
+.model-row.active { background: #1e2740; }
+.model-pick {
+  flex: 1; min-width: 0; display: flex; align-items: center; gap: 7px;
+  background: transparent; border: 0; padding: 6px 9px; text-align: left; color: #c3cad8;
+}
+.model-row.active .model-pick { color: #9db2ff; }
+.model-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.model-meta { flex: none; max-width: 96px; overflow: hidden; text-overflow: ellipsis; font-size: 10px; color: #7d8799; white-space: nowrap; }
+.model-check {
+  flex: none; background: transparent; border: 0; padding: 4px 8px;
+  color: #7d8799; font-size: 12px; line-height: 1;
+}
+.model-check:hover { color: #fff; background: #2c3341; border-radius: 4px; }
+.model-check:disabled { opacity: .4; }
 .model-empty { padding: 10px; color: #7d8799; font-size: 12px; }
 .composer textarea { transition: height .08s ease; }
 
@@ -151,7 +172,8 @@ select { background: #1a1e26; border: 1px solid #363d4c; border-radius: 6px; pad
 .dot { width: 7px; height: 7px; border-radius: 50%; flex: none; background: #6d7688; }
 .dot.ok { background: #46c98a; }
 .dot.bad { background: #e2685c; }
-.dot.wait, .dot.unknown { background: #c9a64a; }
+.dot.warn, .dot.wait, .dot.unknown { background: #c9a64a; }
+.dot.idle { background: #4c5a72; }
 .vpn-menu {
   position: absolute; top: calc(100% + 4px); left: 0; right: 0; z-index: 31;
   background: #161a21; border: 1px solid #363d4c; border-radius: 8px;

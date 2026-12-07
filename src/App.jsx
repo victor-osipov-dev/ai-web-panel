@@ -8,6 +8,28 @@ function statusDot(result, checking) {
   return result.ok ? 'ok' : 'bad';
 }
 
+function modelKey(provider, id) {
+  return `${provider || ''}|${id || ''}`;
+}
+
+function modelDot(health, checking) {
+  if (checking) return 'wait';
+  if (!health) return 'idle';
+  if (health.state === 'ok') return 'ok';
+  if (health.state === 'warn') return 'warn';
+  if (health.state === 'bad') return 'bad';
+  return 'idle';
+}
+
+function modelMeta(health, checking) {
+  if (checking) return 'проверяю…';
+  if (!health) return '';
+  if (health.state === 'ok') return `${health.ms} мс`;
+  if (health.state === 'warn') return 'лимит';
+  if (health.state === 'bad') return 'ошибка';
+  return 'н/д';
+}
+
 function VpnSelect({ modes, value, status, checking, onChange, onRefresh }) {
   const [open, setOpen] = useState(false);
   const ref = useRef(null);
@@ -72,7 +94,7 @@ function VpnSelect({ modes, value, status, checking, onChange, onRefresh }) {
   );
 }
 
-function ModelSelect({ models, value, onChange }) {
+function ModelSelect({ models, value, provider, health, checking, onChange, onCheck }) {
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState('');
   const ref = useRef(null);
@@ -102,15 +124,40 @@ function ModelSelect({ models, value, onChange }) {
     (acc[key] ||= []).push(m);
     return acc;
   }, {});
+  const currentKey = modelKey(provider, value);
+  const currentHealth = health?.[currentKey];
+  const currentChecking = Boolean(checking?.[currentKey]);
 
   return (
     <div className="model-select" ref={ref}>
-      <button type="button" className="model-trigger" onClick={() => setOpen(!open)}>
+      <button
+        type="button"
+        className="model-trigger"
+        onClick={() => setOpen(!open)}
+        title={
+          currentHealth?.error
+            ? currentHealth.error
+            : currentHealth?.state === 'ok'
+              ? `модель отвечает, ${currentHealth.ms} мс`
+              : 'состояние модели'
+        }
+      >
+        <span className={'dot ' + modelDot(currentHealth, currentChecking)} />
         <span className="model-value">{value || 'модель…'}</span>
         <span className="caret">▾</span>
       </button>
       {open && (
         <div className="model-menu">
+          <div className="model-menu-head">
+            <span>модели</span>
+            <button
+              type="button"
+              disabled={!value || currentChecking}
+              onClick={() => onCheck?.(value, provider, true)}
+            >
+              {currentChecking ? 'проверяю…' : 'проверить'}
+            </button>
+          </div>
           <input
             className="model-search"
             autoFocus
@@ -122,20 +169,38 @@ function ModelSelect({ models, value, onChange }) {
             {Object.entries(groups).map(([provider, items]) => (
               <div className="model-group" key={provider}>
                 <div className="model-group-title">{provider}</div>
-                {items.map((m) => (
-                  <button
-                    type="button"
-                    key={`${provider}/${m.id}`}
-                    className={'model-item' + (m.id === value ? ' active' : '')}
-                    onClick={() => {
-                      onChange(m.id);
-                      setOpen(false);
-                      setQuery('');
-                    }}
-                  >
-                    {m.id}
-                  </button>
-                ))}
+                {items.map((m) => {
+                  const k = modelKey(provider, m.id);
+                  const h = health?.[k];
+                  const busy = Boolean(checking?.[k]);
+                  return (
+                    <div className={'model-row' + (m.id === value ? ' active' : '')} key={`${provider}/${m.id}`}>
+                      <button
+                        type="button"
+                        className="model-pick"
+                        title={h?.error || m.id}
+                        onClick={() => {
+                          onChange(m.id, provider);
+                          setOpen(false);
+                          setQuery('');
+                        }}
+                      >
+                        <span className={'dot ' + modelDot(h, busy)} />
+                        <span className="model-name">{m.id}</span>
+                        <span className="model-meta">{modelMeta(h, busy)}</span>
+                      </button>
+                      <button
+                        type="button"
+                        className="model-check"
+                        title="проверить модель"
+                        disabled={busy}
+                        onClick={() => onCheck?.(m.id, provider, true)}
+                      >
+                        ↻
+                      </button>
+                    </div>
+                  );
+                })}
               </div>
             ))}
             {!filtered.length && <div className="model-empty">ничего не найдено</div>}
@@ -154,6 +219,9 @@ export default function App() {
   const [input, setInput] = useState('');
   const [models, setModels] = useState([]);
   const [currentModel, setCurrentModel] = useState('');
+  const [modelProvider, setModelProvider] = useState('');
+  const [modelHealth, setModelHealth] = useState({});
+  const [modelChecking, setModelChecking] = useState({});
   const [permission, setPermission] = useState(null);
   const [status, setStatus] = useState('');
   const [notice, setNotice] = useState('');
@@ -217,6 +285,30 @@ export default function App() {
     [call, vpnModes],
   );
 
+  const checkModel = useCallback(
+    async (model, provider, force = false) => {
+      if (!model) return;
+      const key = modelKey(provider, model);
+      setModelChecking((s) => ({ ...s, [key]: true }));
+      try {
+        const r = await call('model_check', { provider, model, force });
+        setModelHealth((s) => ({ ...s, [key]: { ...r, at: Date.now() } }));
+      } catch (e) {
+        setModelHealth((s) => ({
+          ...s,
+          [key]: { state: 'bad', ok: false, ms: 0, error: String(e.message || e), at: Date.now() },
+        }));
+      } finally {
+        setModelChecking((s) => {
+          const next = { ...s };
+          delete next[key];
+          return next;
+        });
+      }
+    },
+    [call],
+  );
+
   const openSession = useCallback(
     async (id) => {
       if (!id) return;
@@ -236,6 +328,7 @@ export default function App() {
           const m = await call('models', { sessionId: id });
           setModels(Array.isArray(m?.models) ? m.models : []);
           setCurrentModel(m?.current || '');
+          setModelProvider(m?.provider || '');
         } catch {
           // The daemon may be rebuilding its model catalog; keep the previous
           // list instead of showing a transient error on every switch.
@@ -377,6 +470,24 @@ export default function App() {
     const t = setTimeout(() => setNotice(''), 6000);
     return () => clearTimeout(t);
   }, [notice]);
+
+  useEffect(() => {
+    if (!currentModel) return;
+    const provider = modelProvider || models.find((m) => m.id === currentModel)?.provider || '';
+    const t = setTimeout(() => checkModel(currentModel, provider, false), 500);
+    return () => clearTimeout(t);
+  }, [currentModel, modelProvider, models, checkModel]);
+
+  useEffect(() => {
+    if (!currentModel) return;
+    const tick = () => {
+      if (document.visibilityState !== 'visible') return;
+      const provider = modelProvider || models.find((m) => m.id === currentModel)?.provider || '';
+      checkModel(currentModel, provider, false);
+    };
+    const id = setInterval(tick, 60000);
+    return () => clearInterval(id);
+  }, [currentModel, modelProvider, models, checkModel]);
 
   useEffect(() => {
     const el = taRef.current;
@@ -549,12 +660,18 @@ export default function App() {
           <ModelSelect
             models={models}
             value={currentModel}
-            onChange={(model) => {
+            provider={modelProvider}
+            health={modelHealth}
+            checking={modelChecking}
+            onChange={(model, provider) => {
               setCurrentModel(model);
+              if (provider) setModelProvider(provider);
+              checkModel(model, provider || modelProvider, true);
               call('set_model', { sessionId: activeId, model }).catch((err) =>
                 setNotice(String(err.message || err)),
               );
             }}
+            onCheck={checkModel}
           />
           <button
             onClick={() => call('compact', { sessionId: activeId }).catch((e) => setNotice(String(e.message || e)))}
