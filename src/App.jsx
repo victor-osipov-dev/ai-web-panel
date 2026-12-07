@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
 const emptyDraft = () => ({ text: '', reasoning: '', tools: [], usage: null });
 
@@ -28,6 +28,97 @@ function modelMeta(health, checking) {
   if (health.state === 'warn') return 'лимит';
   if (health.state === 'bad') return 'ошибка';
   return 'н/д';
+}
+
+function renderBold(text) {
+  const source = String(text ?? '');
+  const parts = [];
+  let pos = 0;
+  let key = 0;
+  while (pos < source.length) {
+    const start = source.indexOf('**', pos);
+    if (start < 0) {
+      parts.push(source.slice(pos));
+      break;
+    }
+    const end = source.indexOf('**', start + 2);
+    if (end < 0) {
+      parts.push(source.slice(pos));
+      break;
+    }
+    if (start > pos) parts.push(source.slice(pos, start));
+    const bold = source.slice(start + 2, end);
+    if (bold) parts.push(<strong key={`b${key++}`}>{bold}</strong>);
+    else parts.push('****');
+    pos = end + 2;
+  }
+  return parts;
+}
+
+function RichText({ text }) {
+  return <>{renderBold(text)}</>;
+}
+
+function plainPreview(text, max = 90) {
+  const flat = String(text ?? '').replace(/\*\*/g, '').replace(/\s+/g, ' ').trim();
+  return flat.length > max ? `${flat.slice(0, max - 1)}…` : flat;
+}
+
+function PromptNav({ prompts, onJump }) {
+  const [open, setOpen] = useState(false);
+  const ref = useRef(null);
+
+  useEffect(() => {
+    if (!open) return;
+    const onDown = (e) => {
+      if (ref.current && !ref.current.contains(e.target)) setOpen(false);
+    };
+    const onKey = (e) => {
+      if (e.key === 'Escape') setOpen(false);
+    };
+    document.addEventListener('mousedown', onDown);
+    document.addEventListener('keydown', onKey);
+    return () => {
+      document.removeEventListener('mousedown', onDown);
+      document.removeEventListener('keydown', onKey);
+    };
+  }, [open]);
+
+  if (!prompts.length) return null;
+  return (
+    <div className="prompt-nav" ref={ref}>
+      <button
+        type="button"
+        className="prompt-nav-trigger"
+        onClick={() => setOpen(!open)}
+        title="перейти к своему сообщению"
+      >
+        ⇡ промты <span className="prompt-nav-count">{prompts.length}</span>
+      </button>
+      {open && (
+        <div className="prompt-nav-menu">
+          <div className="prompt-nav-head">мои сообщения</div>
+          <div className="prompt-nav-list">
+            {prompts.map((p) => (
+              <button
+                type="button"
+                key={p.index}
+                className="prompt-nav-item"
+                title={p.text}
+                onClick={() => {
+                  onJump(p.index);
+                  setOpen(false);
+                }}
+              >
+                <span className="prompt-nav-num">{p.number}</span>
+                <span className="prompt-nav-text">{plainPreview(p.text)}</span>
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
+    </div>
+  );
 }
 
 function VpnSelect({ modes, value, status, checking, onChange, onRefresh }) {
@@ -240,6 +331,32 @@ export default function App() {
   const chatRef = useRef(null);
   const stickRef = useRef(true);
   const taRef = useRef(null);
+  const msgRefs = useRef(new Map());
+  const flashTimer = useRef(0);
+  const [flashIndex, setFlashIndex] = useState(-1);
+
+  const userPrompts = useMemo(() => {
+    const out = [];
+    let number = 0;
+    history.forEach((m, index) => {
+      if (m.role !== 'user') return;
+      number += 1;
+      out.push({ index, number, text: String(m.content ?? '') });
+    });
+    return out;
+  }, [history]);
+
+  const jumpToPrompt = useCallback((index) => {
+    const el = msgRefs.current.get(index);
+    if (!el) return;
+    stickRef.current = false;
+    el.scrollIntoView({ block: 'center', behavior: 'smooth' });
+    setFlashIndex(index);
+    clearTimeout(flashTimer.current);
+    flashTimer.current = setTimeout(() => setFlashIndex(-1), 1600);
+  }, []);
+
+  useEffect(() => () => clearTimeout(flashTimer.current), []);
 
   const call = useCallback((cmd, args = {}) => {
     const id = ++seq.current;
@@ -674,6 +791,7 @@ export default function App() {
             }}
             onCheck={checkModel}
           />
+          <PromptNav prompts={userPrompts} onJump={jumpToPrompt} />
           <button
             onClick={() => call('compact', { sessionId: activeId }).catch((e) => setNotice(String(e.message || e)))}
             title="сжать контекст"
@@ -694,9 +812,18 @@ export default function App() {
           }}
         >
           {history.map((m, i) => (
-            <div key={i} className={`msg ${m.role}`}>
+            <div
+              key={i}
+              ref={(el) => {
+                if (el) msgRefs.current.set(i, el);
+                else msgRefs.current.delete(i);
+              }}
+              className={`msg ${m.role}${flashIndex === i ? ' flash' : ''}`}
+            >
               <div className="role">{m.role === 'user' ? 'вы' : m.role === 'assistant' ? 'агент' : m.role}</div>
-              <div className="content">{m.content || ''}</div>
+              <div className="content">
+                {m.role === 'tool' ? String(m.content ?? '') : <RichText text={m.content} />}
+              </div>
               {m.reasoning && <details className="thinking"><summary>размышление</summary><pre>{m.reasoning}</pre></details>}
               {m.tools?.length > 0 && (
                 <div className="tools">
@@ -721,7 +848,7 @@ export default function App() {
                   <pre>{String(t.output).slice(0, 4000)}</pre>
                 </details>
               ))}
-              <div className="content">{draft.text || <span className="muted">…</span>}</div>
+              <div className="content">{draft.text ? <RichText text={draft.text} /> : <span className="muted">…</span>}</div>
               {draft.usage && (
                 <div className="usage">
                   in {draft.usage.input} · out {draft.usage.output} · cache {draft.usage.cache_read_input || 0}
