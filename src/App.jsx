@@ -3,6 +3,37 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 const emptyDraft = () => ({ text: '', reasoning: '', tools: [], usage: null });
 const ACTIVE_SESSION_KEY = 'jcode.activeSession';
 
+function readSavedSession() {
+  try {
+    const fromUrl = new URLSearchParams(location.search).get('session');
+    if (fromUrl) return fromUrl;
+  } catch {
+    /* ignore */
+  }
+  try {
+    return localStorage.getItem(ACTIVE_SESSION_KEY) || '';
+  } catch {
+    return '';
+  }
+}
+
+function storeSavedSession(id) {
+  try {
+    const url = new URL(location.href);
+    if (id) url.searchParams.set('session', id);
+    else url.searchParams.delete('session');
+    window.history.replaceState(null, '', `${url.pathname}${url.search}${url.hash}`);
+  } catch {
+    /* ignore */
+  }
+  try {
+    if (id) localStorage.setItem(ACTIVE_SESSION_KEY, id);
+    else localStorage.removeItem(ACTIVE_SESSION_KEY);
+  } catch {
+    /* private mode or storage disabled */
+  }
+}
+
 function statusDot(result, checking) {
   if (checking) return 'wait';
   if (!result) return 'unknown';
@@ -102,6 +133,50 @@ function RichText({ text }) {
 function plainPreview(text, max = 90) {
   const flat = String(text ?? '').replace(/\*\*/g, '').replace(/\s+/g, ' ').trim();
   return flat.length > max ? `${flat.slice(0, max - 1)}…` : flat;
+}
+
+function sessionLabel(session) {
+  return session.title || String(session.session_id || '').replace('session_', '').slice(0, 18);
+}
+
+function HomePage({ sessions, onOpen, onNew, onMenu }) {
+  return (
+    <div className="home">
+      <div className="home-head">
+        <button className="menu" onClick={onMenu} title="сессии">
+          ☰ <span className="menu-label">сессии</span>
+        </button>
+        <div className="home-title">
+          <div className="home-brand">
+            jcode<span>·web</span>
+          </div>
+          <div className="home-sub">выберите сессию или создайте новую</div>
+        </div>
+        <button type="button" className="home-new" onClick={onNew}>
+          + новая сессия
+        </button>
+      </div>
+      {sessions.length > 0 ? (
+        <div className="home-grid">
+          {sessions.map((s) => (
+            <button
+              type="button"
+              className="home-card"
+              key={s.session_id}
+              onClick={() => onOpen(s.session_id)}
+              title={s.working_dir || s.session_id}
+            >
+              <span className="home-card-title">{sessionLabel(s)}</span>
+              <span className="home-card-dir">{s.working_dir || s.session_id}</span>
+              {s.status && <span className="home-card-status">{s.status}</span>}
+            </button>
+          ))}
+        </div>
+      ) : (
+        <div className="home-empty">Сессий пока нет. Создайте первую.</div>
+      )}
+    </div>
+  );
 }
 
 function PromptNav({ prompts, onJump }) {
@@ -356,6 +431,9 @@ export default function App() {
   const [permission, setPermission] = useState(null);
   const [status, setStatus] = useState('');
   const [modelBusy, setModelBusy] = useState(false);
+  const [restoring, setRestoring] = useState(() => {
+    return Boolean(readSavedSession());
+  });
   const [notice, setNotice] = useState('');
   const [vpnModes, setVpnModes] = useState([]);
   const [vpnPort, setVpnPort] = useState(0);
@@ -484,11 +562,7 @@ export default function App() {
       try {
         const info = await call('attach', { sessionId: id });
         setModelBusy(isBusyStatus(info?.status));
-        try {
-          localStorage.setItem(ACTIVE_SESSION_KEY, id);
-        } catch {
-          /* private mode or storage disabled */
-        }
+        storeSavedSession(id);
         const h = await call('history', { sessionId: id });
         setHistory(Array.isArray(h) ? h : h?.messages || []);
         try {
@@ -507,6 +581,19 @@ export default function App() {
     [call],
   );
 
+  const goHome = useCallback(() => {
+    activeRef.current = '';
+    setActiveId('');
+    setHistory([]);
+    setDraft(emptyDraft());
+    setPermission(null);
+    setModelBusy(false);
+    setStatus('');
+    setRestoring(false);
+    setMenuOpen(false);
+    storeSavedSession('');
+  }, []);
+
   useEffect(() => {
     const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
     const ws = new WebSocket(`${proto}//${location.host}/ws`);
@@ -521,24 +608,22 @@ export default function App() {
           runVpnCheck();
         })
         .catch(() => {});
-      let saved = '';
-      try {
-        saved = localStorage.getItem(ACTIVE_SESSION_KEY) || '';
-      } catch {
-        /* storage disabled */
-      }
+      const saved = readSavedSession();
       if (saved && !activeRef.current && list.some((s) => s.session_id === saved)) {
-        openSession(saved);
+        await openSession(saved);
       } else if (saved && !list.some((s) => s.session_id === saved)) {
-        try {
-          localStorage.removeItem(ACTIVE_SESSION_KEY);
-        } catch {
-          /* ignore */
-        }
+        storeSavedSession('');
       }
+      setRestoring(false);
     };
-    ws.onclose = () => setNotice('connection lost — reload the page');
-    ws.onerror = () => setNotice('websocket error');
+    ws.onclose = () => {
+      setRestoring(false);
+      setNotice('connection lost — reload the page');
+    };
+    ws.onerror = () => {
+      setRestoring(false);
+      setNotice('websocket error');
+    };
 
     ws.onmessage = (event) => {
       let msg;
@@ -570,7 +655,7 @@ export default function App() {
 
       const ev = msg.event || {};
       const sid = ev.session_id || msg.sessionId;
-      if (sid && activeRef.current && sid !== activeRef.current) return;
+      if (sid && sid !== activeRef.current) return;
 
       switch (ev.ev) {
         case 'history':
@@ -754,11 +839,7 @@ export default function App() {
         setHistory([]);
         setDraft(emptyDraft());
         setModelBusy(false);
-        try {
-          localStorage.removeItem(ACTIVE_SESSION_KEY);
-        } catch {
-          /* ignore */
-        }
+        storeSavedSession('');
       }
       await refreshSessions();
     } catch (e) {
@@ -784,9 +865,29 @@ export default function App() {
     <div className="app">
       <div className={'overlay' + (menuOpen ? ' show' : '')} onClick={() => setMenuOpen(false)} />
       <aside className={'sidebar' + (menuOpen ? ' open' : '')}>
-        <div className="brand">
+        <div
+          className="brand"
+          role="button"
+          tabIndex={0}
+          title="на главную"
+          onClick={goHome}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' || e.key === ' ') {
+              e.preventDefault();
+              goHome();
+            }
+          }}
+        >
           jcode<span>·web</span>
-          <button className="close-menu" onClick={() => setMenuOpen(false)}>✕</button>
+          <button
+            className="close-menu"
+            onClick={(e) => {
+              e.stopPropagation();
+              setMenuOpen(false);
+            }}
+          >
+            ✕
+          </button>
         </div>
         <button className="new" onClick={newSession}>+ новая сессия</button>
         <div className="sessions">
@@ -846,6 +947,19 @@ export default function App() {
       </aside>
 
       <main className="main">
+        {!activeId ? (
+          restoring ? (
+            <div className="home-loading">загружаю сессию…</div>
+          ) : (
+            <HomePage
+              sessions={sessions}
+              onOpen={openSession}
+              onNew={newSession}
+              onMenu={() => setMenuOpen(true)}
+            />
+          )
+        ) : (
+          <>
         <header className="topbar">
           <button className="menu" onClick={() => setMenuOpen(!menuOpen)} title="сессии">
             ☰ <span className="menu-label">сессии</span>
@@ -983,6 +1097,8 @@ export default function App() {
             отправить
           </button>
         </div>
+          </>
+        )}
       </main>
     </div>
   );
