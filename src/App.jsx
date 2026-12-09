@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { parseInline } from './markdown.js';
 
 const emptyDraft = () => ({ text: '', reasoning: '', tools: [], usage: null });
 const ACTIVE_SESSION_KEY = 'jcode.activeSession';
@@ -127,29 +128,21 @@ function isBusyStatus(status) {
   return /^(processing|busy|working|streaming|thinking|running)$/i.test(String(status || ''));
 }
 
-function renderBold(text, prefix = 'b') {
-  const source = String(text ?? '');
-  const parts = [];
-  let pos = 0;
-  let key = 0;
-  while (pos < source.length) {
-    const start = source.indexOf('**', pos);
-    if (start < 0) {
-      parts.push(source.slice(pos));
-      break;
-    }
-    const end = source.indexOf('**', start + 2);
-    if (end < 0) {
-      parts.push(source.slice(pos));
-      break;
-    }
-    if (start > pos) parts.push(source.slice(pos, start));
-    const bold = source.slice(start + 2, end);
-    if (bold) parts.push(<strong key={`${prefix}-${key++}`}>{bold}</strong>);
-    else parts.push('****');
-    pos = end + 2;
-  }
-  return parts;
+function renderInlineNodes(nodes, prefix) {
+  return nodes.map((node, index) => {
+    if (typeof node === 'string') return node;
+    const key = `${prefix}-${index}`;
+    const children = renderInlineNodes(node.children || [], key);
+    return node.kind === 'strong' ? (
+      <strong key={key}>{children}</strong>
+    ) : (
+      <em key={key}>{children}</em>
+    );
+  });
+}
+
+function renderInline(text, prefix = 't') {
+  return renderInlineNodes(parseInline(text), prefix);
 }
 
 function RichText({ text }) {
@@ -161,20 +154,20 @@ function RichText({ text }) {
   while (pos <= source.length) {
     const start = source.indexOf('```', pos);
     if (start < 0) {
-      nodes.push(...renderBold(source.slice(pos), `t${textBlock++}`));
+      nodes.push(...renderInline(source.slice(pos), `t${textBlock++}`));
       break;
     }
     const lineEnd = source.indexOf('\n', start + 3);
     if (lineEnd < 0) {
-      nodes.push(...renderBold(source.slice(pos), `t${textBlock++}`));
+      nodes.push(...renderInline(source.slice(pos), `t${textBlock++}`));
       break;
     }
     const close = source.indexOf('```', lineEnd + 1);
     if (close < 0) {
-      nodes.push(...renderBold(source.slice(pos), `t${textBlock++}`));
+      nodes.push(...renderInline(source.slice(pos), `t${textBlock++}`));
       break;
     }
-    if (start > pos) nodes.push(...renderBold(source.slice(pos, start), `t${textBlock++}`));
+    if (start > pos) nodes.push(...renderInline(source.slice(pos, start), `t${textBlock++}`));
     const lang = source.slice(start + 3, lineEnd).trim().split(/\s+/)[0] || '';
     const code = source.slice(lineEnd + 1, close).replace(/\n$/, '');
     const lines = code ? code.split('\n').length : 0;
