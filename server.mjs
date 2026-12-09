@@ -165,17 +165,28 @@ function providerApiKey(provider) {
   return '';
 }
 
+function providerKey(hint) {
+  const { providers } = getProviderConfig();
+  if (!hint) return '';
+  if (providers[hint]) return hint;
+  // jcode reports display names ("OpenCode Go") in runtime routes while the
+  // config uses slugs ("opencode-go"); match them without inventing a mapping.
+  const norm = (s) => String(s || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+  const want = norm(hint);
+  return Object.keys(providers).find((key) => norm(key) === want) || '';
+}
+
 function resolveModelProvider(model, hint) {
   const { providers, defaultProvider } = getProviderConfig();
-  if (hint && providers[hint]) return hint;
+  const key = providerKey(hint);
+  if (key) return key;
   const owners = Object.values(providers)
     .filter((p) => p.models.includes(model))
     .map((p) => p.name);
   if (owners.length === 1) return owners[0];
-  // The panel labels catalog-only models as "jcode"; test those against the
-  // configured default provider instead of reporting "unknown".
-  if (!hint || hint === 'jcode') return defaultProvider;
-  return '';
+  // Catalog-only models (or a display name we do not know) are probed against
+  // the configured default provider instead of reporting "not configured".
+  return defaultProvider;
 }
 
 function dechunk(buf) {
