@@ -925,8 +925,14 @@ export default function App() {
           setCurrentModel((c) => ev.current || c);
           break;
         case 'session_status':
-          setStatus(ev.status || '');
+          // The daemon reports technical states ("attached", "active") that are
+          // not worth showing; the footer is reserved for real problems.
           setModelBusy(isBusyStatus(ev.status));
+          if (isBusyStatus(ev.status) || /^(active|attached|idle|ready|ok)$/i.test(String(ev.status || ''))) {
+            setStatus('');
+          } else {
+            setStatus(ev.status || '');
+          }
           break;
         case 'turn_done':
           setDraft((d) => {
