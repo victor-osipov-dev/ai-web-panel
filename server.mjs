@@ -403,8 +403,27 @@ async function connectJcode() {
   return c;
 }
 
-function makeConnection(ws) {
-  const conn = {
+// Keep the shared harness warm. With one connection per browser tab an idle
+// panel has no clients at all, and the daemon hibernates after ~5 minutes;
+// the next page load would then fail until the bridge is restarted. This
+// connection never attaches to a session, it only holds the socket open.
+let keepaliveClient = null;
+async function keepDaemonWarm() {
+  if (keepaliveClient && !keepaliveClient.closed) return;
+  try {
+    const c = await connectJcode();
+    keepaliveClient = c;
+    c.on('close', () => {
+      if (keepaliveClient === c) keepaliveClient = null;
+    });
+  } catch {
+    /* the daemon is down; retry on the next tick */
+  }
+}
+void keepDaemonWarm();
+setInterval(keepDaemonWarm, 60_000).unref?.();
+
+function makeConnection(ws) {  const conn = {
     ws,
     client: null,
     clientPromise: null,
