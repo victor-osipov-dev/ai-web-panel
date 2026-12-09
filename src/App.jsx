@@ -62,6 +62,67 @@ function modelMeta(health, checking) {
   return 'н/д';
 }
 
+function formatTokens(value) {
+  const n = Number(value);
+  if (!Number.isFinite(n) || n <= 0) return '0';
+  if (n >= 1000000) return `${(n / 1000000).toFixed(n >= 10000000 ? 0 : 1)}M`;
+  if (n >= 10000) return `${Math.round(n / 1000)}k`;
+  if (n >= 1000) return `${(n / 1000).toFixed(1)}k`;
+  return String(Math.round(n));
+}
+
+function isAnthropicProvider(provider) {
+  return /anthropic|claude/i.test(String(provider || ''));
+}
+
+function usageContextTokens(usage, provider) {
+  if (!usage) return 0;
+  const prompt = Number(usage.prompt_tokens ?? usage.total_input_tokens);
+  if (Number.isFinite(prompt) && prompt > 0) return prompt;
+  const input = Number(usage.input ?? usage.input_tokens ?? 0) || 0;
+  const cacheRead = Number(usage.cache_read_input ?? usage.cache_read_input_tokens ?? 0) || 0;
+  const cacheCreate = Number(usage.cache_creation_input ?? usage.cache_creation_input_tokens ?? 0) || 0;
+  return isAnthropicProvider(provider) ? input + cacheRead + cacheCreate : input;
+}
+
+function lastHistoryUsage(messages, provider) {
+  if (!Array.isArray(messages)) return null;
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    const m = messages[i];
+    if (!m || m.role !== 'assistant') continue;
+    const candidates = [m.usage, m.response_stats, m.token_usage].filter(Boolean);
+    for (const usage of candidates) {
+      if (usageContextTokens(usage, provider) > 0) return usage;
+    }
+  }
+  return null;
+}
+
+function ContextMeter({ usage, contextWindow, provider }) {
+  const used = usageContextTokens(usage, provider);
+  if (!used && !contextWindow) return null;
+  const ratio = contextWindow > 0 ? Math.min(used / contextWindow, 1) : 0;
+  const percent = contextWindow > 0 ? Math.round(ratio * 100) : 0;
+  const level = percent >= 90 ? 'bad' : percent >= 70 ? 'warn' : '';
+  const cacheRead = Number(usage?.cache_read_input ?? usage?.cache_read_input_tokens ?? 0) || 0;
+  const output = Number(usage?.output ?? usage?.output_tokens ?? 0) || 0;
+  const title = contextWindow > 0
+    ? `контекст: ${used.toLocaleString()} из ${contextWindow.toLocaleString()} токенов (${percent}%)\n` +
+      `ответ: ${output.toLocaleString()}, из кэша: ${cacheRead.toLocaleString()}`
+    : `контекст: ${used.toLocaleString()} токенов, лимит неизвестен`;
+  return (
+    <div className={`ctx ${level}`} title={title}>
+      <span className="ctx-label">контекст</span>
+      <span className="ctx-bar">
+        <span className="ctx-fill" style={{ width: `${contextWindow > 0 ? Math.max(percent, used ? 2 : 0) : 100}%` }} />
+      </span>
+      <span className="ctx-text">
+        {contextWindow > 0 ? `${percent}% · ${formatTokens(used)} / ${formatTokens(contextWindow)}` : formatTokens(used)}
+      </span>
+    </div>
+  );
+}
+
 function isBusyStatus(status) {
   return /^(processing|busy|working|streaming|thinking|running)$/i.test(String(status || ''));
 }
@@ -428,6 +489,9 @@ export default function App() {
   const [modelProvider, setModelProvider] = useState('');
   const [modelHealth, setModelHealth] = useState({});
   const [modelChecking, setModelChecking] = useState({});
+  const [contextWindow, setContextWindow] = useState(0);
+  const [contextUsage, setContextUsage] = useState(null);
+  const [compacting, setCompacting] = useState(false);
   const [permission, setPermission] = useState(null);
   const [status, setStatus] = useState('');
   const [modelBusy, setModelBusy] = useState(false);
@@ -447,6 +511,7 @@ export default function App() {
   const seq = useRef(0);
   const pending = useRef(new Map());
   const activeRef = useRef('');
+  const providerRef = useRef('');
   const chatRef = useRef(null);
   const stickRef = useRef(true);
   const taRef = useRef(null);
@@ -476,6 +541,10 @@ export default function App() {
   }, []);
 
   useEffect(() => () => clearTimeout(flashTimer.current), []);
+
+  useEffect(() => {
+    providerRef.current = modelProvider;
+  }, [modelProvider]);
 
   const call = useCallback((cmd, args = {}) => {
     const id = ++seq.current;
@@ -547,6 +616,32 @@ export default function App() {
     [call],
   );
 
+  const refreshContext = useCallback(
+    async (sessionId) => {
+      if (!sessionId) return;
+      try {
+        const r = await call('context', { sessionId });
+        if (sessionId === activeRef.current && r?.contextWindow) setContextWindow(r.contextWindow);
+      } catch {
+        // Busy sessions refuse runtime commands; the next turn will retry.
+      }
+    },
+    [call],
+  );
+
+  const compactNow = useCallback(async () => {
+    if (!activeRef.current || compacting) return;
+    setCompacting(true);
+    try {
+      await call('compact', { sessionId: activeRef.current });
+      setNotice('сжатие контекста запущено…');
+    } catch (e) {
+      setNotice(String(e.message || e));
+    } finally {
+      setCompacting(false);
+    }
+  }, [call, compacting]);
+
   const openSession = useCallback(
     async (id) => {
       if (!id) return;
@@ -558,27 +653,33 @@ export default function App() {
       setHistory([]);
       setPermission(null);
       setModelBusy(false);
+      setContextWindow(0);
+      setContextUsage(null);
       stickRef.current = true;
       try {
         const info = await call('attach', { sessionId: id });
         setModelBusy(isBusyStatus(info?.status));
         storeSavedSession(id);
         const h = await call('history', { sessionId: id });
-        setHistory(Array.isArray(h) ? h : h?.messages || []);
+        const messages = Array.isArray(h) ? h : h?.messages || [];
+        setHistory(messages);
         try {
           const m = await call('models', { sessionId: id });
           setModels(Array.isArray(m?.models) ? m.models : []);
           setCurrentModel(m?.current || '');
-          setModelProvider(m?.provider || '');
+          const provider = m?.provider || '';
+          setModelProvider(provider);
+          setContextUsage(lastHistoryUsage(messages, provider));
         } catch {
           // The daemon may be rebuilding its model catalog; keep the previous
           // list instead of showing a transient error on every switch.
         }
+        refreshContext(id);
       } catch (e) {
         setNotice(String(e.message || e));
       }
     },
-    [call],
+    [call, refreshContext],
   );
 
   const goHome = useCallback(() => {
@@ -591,6 +692,8 @@ export default function App() {
     setStatus('');
     setRestoring(false);
     setMenuOpen(false);
+    setContextWindow(0);
+    setContextUsage(null);
     storeSavedSession('');
   }, []);
 
@@ -658,9 +761,13 @@ export default function App() {
       if (sid && sid !== activeRef.current) return;
 
       switch (ev.ev) {
-        case 'history':
-          setHistory(ev.messages || []);
+        case 'history': {
+          const messages = ev.messages || [];
+          setHistory(messages);
+          const usage = lastHistoryUsage(messages, providerRef.current);
+          if (usage) setContextUsage(usage);
           break;
+        }
         case 'message_accepted':
           setModelBusy(true);
           break;
@@ -698,10 +805,31 @@ export default function App() {
           break;
         case 'token_usage':
           setDraft((d) => ({ ...d, usage: ev }));
+          setContextUsage(ev);
+          if (ev.effective_budget) setContextWindow(Number(ev.effective_budget) || 0);
           break;
         case 'model_info':
           if (ev.provider) setModelProvider(ev.provider);
           if (ev.model) setCurrentModel(ev.model);
+          if (ev.context_window) setContextWindow(Number(ev.context_window) || 0);
+          refreshContext(activeRef.current);
+          break;
+        case 'model_changed':
+          if (ev.model) setCurrentModel(ev.model);
+          if (ev.context_window) setContextWindow(Number(ev.context_window) || 0);
+          refreshContext(activeRef.current);
+          break;
+        case 'context_cap_changed':
+          setContextWindow(Number(ev.effective_budget || ev.max_context_tokens) || 0);
+          break;
+        case 'compaction':
+          if (ev.pre_tokens || ev.post_tokens) {
+            setNotice(`контекст сжат: ${formatTokens(ev.pre_tokens || 0)} → ${formatTokens(ev.post_tokens || 0)}`);
+          }
+          refreshContext(activeRef.current);
+          break;
+        case 'compacted':
+          refreshContext(activeRef.current);
           break;
         case 'models':
           setModels((ev.models || []).map((m) => (typeof m === 'string' ? { id: m, provider: 'jcode' } : m)));
@@ -723,11 +851,13 @@ export default function App() {
           });
           setStatus('');
           setModelBusy(false);
+          refreshContext(activeRef.current);
           break;
         case 'turn_stopped':
           setStatus(ev.message || ev.reason || '');
           setDraft(emptyDraft());
           setModelBusy(false);
+          refreshContext(activeRef.current);
           break;
         default:
           break;
@@ -738,7 +868,7 @@ export default function App() {
       ws.close();
       wsRef.current = null;
     };
-  }, [refreshSessions, openSession, runVpnCheck]);
+  }, [refreshSessions, openSession, runVpnCheck, refreshContext]);
 
   useEffect(() => {
     const el = chatRef.current;
@@ -989,12 +1119,14 @@ export default function App() {
             }}
             onCheck={checkModel}
           />
+          <ContextMeter usage={contextUsage} contextWindow={contextWindow} provider={modelProvider} />
           <PromptNav prompts={userPrompts} onJump={jumpToPrompt} />
           <button
-            onClick={() => call('compact', { sessionId: activeId }).catch((e) => setNotice(String(e.message || e)))}
+            onClick={compactNow}
+            disabled={modelBusy || compacting}
             title="сжать контекст"
           >
-            сжать
+            {compacting ? 'сжимаю…' : 'сжать'}
           </button>
           <button onClick={() => call('cancel', { sessionId: activeId })} title="остановить">
             стоп

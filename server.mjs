@@ -538,6 +538,27 @@ async function handleCommand(msg) {
       case 'compact':
         result = await client.compact(args.sessionId);
         break;
+      case 'context': {
+        // The harness exposes the effective context window through the
+        // `context` runtime command. It can refuse while a turn is running,
+        // which is fine: the UI retries after the turn finishes.
+        const frame = await client.requestFrame({
+          req: 'runtime_command',
+          session_id: args.sessionId,
+          command: 'context',
+          args: [],
+        });
+        if (frame?.ev !== 'runtime_command_result') {
+          throw new Error(frame?.message || 'context unavailable');
+        }
+        const data = frame.data || {};
+        result = {
+          contextWindow: Number(data.context_window) || 0,
+          messageCount: Array.isArray(data.messages) ? data.messages.length : 0,
+          toolCount: Array.isArray(data.current_tools) ? data.current_tools.length : 0,
+        };
+        break;
+      }
       case 'permission':
         result = await client.respondToPermission(args.sessionId, args.requestId, args.decision);
         break;
