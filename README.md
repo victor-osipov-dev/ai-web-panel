@@ -116,6 +116,11 @@ node scripts/smoke-model-health.mjs 8193   # ping, models и живая пров
   `no-store`. Есть `GET /healthz` для мониторинга.
 - Живость WebSocket проверяется ping/pong каждые 30 с: «зависшие» вкладки
   отключаются, а не держат память.
+- Панель держит одно «тёплое» подключение к демону без attach: иначе при
+  отсутствии открытых вкладок jcode засыпает через 5 минут, и следующая
+  загрузка страницы падает с `harness connection closed`. Дополнительно
+  `jcode-daemon-keepalive.timer` раз в 2 минуты выполняет идемпотентный
+  `jcode server start`, а в юнитах выставлен `JCODE_HIBERNATION_IDLE_SECS`.
 
 ## Главная и восстановление сессии
 
@@ -175,8 +180,13 @@ jcode не умеет работать с `socks5://user:pass@…`, поэтом
 
 ```bash
 systemctl status jcode-bridge jcode-web
+systemctl status jcode-daemon-keepalive.timer
+systemctl list-timers jcode-daemon-keepalive.timer
 journalctl -u jcode-web -f
 ```
+
+Если демон jcode всё же умер (`harness connection closed` во всех вкладках),
+его поднимает таймер; вручную — `jcode server start` (бинарник 1.0.1).
 
 Откат на pi-web:
 
