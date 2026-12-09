@@ -49,8 +49,8 @@ select { background: #1a1e26; border: 1px solid #363d4c; border-radius: 6px; pad
 .status { white-space: pre-wrap; max-height: 140px; overflow: auto; }
 .notice { color: #ffb4a8; }
 .main { flex: 1; display: flex; flex-direction: column; min-width: 0; min-height: 0; }
-.topbar { display: flex; align-items: center; gap: 8px; padding: 9px 14px; border-bottom: 1px solid #262b35; background: #12151b; }
-.cwd { flex: 1; color: #7d8799; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; }
+.topbar { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; padding: 9px 14px; border-bottom: 1px solid #262b35; background: #12151b; }
+.cwd { flex: 1 1 0; min-width: 0; color: #7d8799; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; }
 .ctx { display: flex; align-items: center; gap: 6px; flex: none; font-size: 11px; color: #8b94a5; white-space: nowrap; }
 .ctx-bar { width: 54px; height: 5px; border-radius: 3px; background: #262b35; overflow: hidden; }
 .ctx-fill { display: block; height: 100%; background: #5f7cff; transition: width .25s ease; }
@@ -74,7 +74,7 @@ select { background: #1a1e26; border: 1px solid #363d4c; border-radius: 6px; pad
 .home-new { flex: none; background: #24304a; border-color: #3d5a96; min-height: 40px; }
 .home-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); gap: 10px; }
 .home-card {
-  display: flex; flex-direction: column; gap: 6px; text-align: left; min-height: 88px;
+  display: flex; flex-direction: column; gap: 6px; text-align: left; min-height: 88px; min-width: 0;
   background: #171b22; border: 1px solid #242a34; border-radius: 10px; padding: 12px 14px;
 }
 .home-card:hover { background: #1c2230; border-color: #3d5a96; }
@@ -128,12 +128,12 @@ select { background: #1a1e26; border: 1px solid #363d4c; border-radius: 6px; pad
 
 @media (max-width: 900px), (pointer: coarse) {
   .sidebar {
-    position: fixed; z-index: 20; left: 0; top: 0; bottom: 0;
+    position: fixed; z-index: 40; left: 0; top: 0; bottom: 0;
     width: min(86vw, 300px); transform: translateX(-100%);
     transition: transform .18s ease; box-shadow: 8px 0 30px #0008;
   }
   .sidebar.open { transform: none; }
-  .overlay.show { display: block; position: fixed; inset: 0; background: #0009; z-index: 15; }
+  .overlay.show { display: block; position: fixed; inset: 0; background: #0009; z-index: 35; }
   .menu, .close-menu { display: block; }
   .menu-label { display: inline; }
   .menu { flex: none; min-width: 44px; background: #24304a; border-color: #3d5a96; }
@@ -147,7 +147,7 @@ select { background: #1a1e26; border: 1px solid #363d4c; border-radius: 6px; pad
     flex-wrap: wrap; gap: 6px; padding: 8px 10px;
     padding-top: calc(8px + env(safe-area-inset-top, 0px));
   }
-  .cwd { flex-basis: 100%; order: 3; font-size: 11px; }
+  .cwd { order: 4; flex: 1 1 0; min-width: 0; font-size: 11px; }
   .vpn-select { flex: 1 1 45%; order: 1; min-width: 0; }
   .vpn-menu { left: auto; right: 0; width: min(82vw, 300px); }
   .ctx { order: 2; }
@@ -159,7 +159,7 @@ select { background: #1a1e26; border: 1px solid #363d4c; border-radius: 6px; pad
   .home-head { flex-wrap: wrap; }
   .home-brand { font-size: 20px; }
   .home-new { order: 3; width: 100%; }
-  .home-grid { grid-template-columns: 1fr; }
+  .home-grid { grid-template-columns: minmax(0, 1fr); }
   .msg { padding: 9px 10px; }
   .composer { padding: 8px 10px calc(10px + env(safe-area-inset-bottom, 0px)); }
   .composer textarea { height: 56px; font-size: 16px; }
@@ -167,13 +167,18 @@ select { background: #1a1e26; border: 1px solid #363d4c; border-radius: 6px; pad
   .permission .row { flex-wrap: wrap; }
 }
 
-.model-select { position: relative; flex: 1; min-width: 120px; max-width: 340px; }
+.model-select { position: relative; flex: 1 1 300px; min-width: 150px; max-width: 300px; }
 .model-trigger {
   width: 100%; display: flex; align-items: center; justify-content: space-between; gap: 6px;
   background: #1a1e26; border: 1px solid #363d4c; border-radius: 6px; padding: 6px 9px; text-align: left;
 }
 .model-trigger:hover { background: #232833; }
-.model-value { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.model-value { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.model-provider {
+  flex: 0 0 auto; min-width: 0; max-width: 46%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  color: #8b94a5; font-size: 10px;
+}
+.model-provider::before { content: "·"; padding-right: 4px; color: #5b6474; }
 .caret { color: #8b94a5; }
 .model-menu {
   position: absolute; top: calc(100% + 4px); left: 0; right: 0; z-index: 30;
@@ -220,7 +225,7 @@ select { background: #1a1e26; border: 1px solid #363d4c; border-radius: 6px; pad
 .model-empty { padding: 10px; color: #7d8799; font-size: 12px; }
 .composer textarea { transition: height .08s ease; }
 
-.vpn-select { position: relative; flex: 0 1 220px; min-width: 140px; }
+.vpn-select { position: relative; flex: 0 1 200px; min-width: 130px; }
 .prompt-nav { position: relative; flex: none; }
 .prompt-nav-trigger { display: flex; align-items: center; gap: 6px; font-size: 12px; white-space: nowrap; }
 .prompt-nav-count {
@@ -276,13 +281,29 @@ select { background: #1a1e26; border: 1px solid #363d4c; border-radius: 6px; pad
 .vpn-item-meta { font-size: 10px; color: #7d8799; white-space: nowrap; }
 
 @media (max-width: 900px), (pointer: coarse) {
-  .model-select { order: 2; max-width: none; min-width: 0; flex: 1 1 45%; }
-  .model-menu { left: auto; right: 0; width: min(78vw, 320px); }
-  .model-list { max-height: 50vh; }
+  .model-select { order: 2; flex: 1 1 100%; max-width: none; min-width: 0; }
+  .model-trigger { min-width: 0; }
+
+  /* Dropdowns become viewport sheets: anchoring them to a trigger that sits on
+     the left half of the topbar pushed their right-aligned menus off-screen on
+     phones (the prompt list lost ~150 px on the left, the model list ~50 px). */
+  .model-menu,
+  .prompt-nav-menu,
+  .vpn-menu {
+    position: fixed; top: auto;
+    bottom: calc(8px + env(safe-area-inset-bottom, 0px));
+    left: 8px; right: 8px;
+    width: auto; min-width: 0;
+    max-height: 62vh;
+  }
+  .model-menu, .prompt-nav-menu { display: flex; flex-direction: column; }
+
+  .model-list { max-height: none; flex: 1 1 auto; min-height: 0; }
+  .prompt-nav-list { max-height: none; flex: 1 1 auto; min-height: 0; }
+  .vpn-menu { overflow-y: auto; }
 }
 
 @media (max-width: 420px) {
   .vpn-select { flex-basis: 100%; }
-  .model-select { max-width: 100%; }
-  .vpn-menu { width: min(92vw, 340px); }
+  .model-select { max-width: none; }
 }

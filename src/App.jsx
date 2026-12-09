@@ -404,6 +404,11 @@ function ModelSelect({ models, value, provider, health, checking, onChange, onCh
       >
         <span className={'dot ' + modelDot(currentHealth, currentChecking)} />
         <span className="model-value">{value || 'модель…'}</span>
+        {provider && (
+          <span className="model-provider" title={provider}>
+            {provider}
+          </span>
+        )}
         <span className="caret">▾</span>
       </button>
       {open && (
