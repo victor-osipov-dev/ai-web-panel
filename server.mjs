@@ -12,6 +12,7 @@ const DIST = path.join(__dirname, 'dist');
 const PORT = Number(process.env.PORT || 8193);
 const DEFAULT_CWD = process.env.JCODE_WEB_CWD || '/root';
 const SESSIONS_DIR = process.env.JCODE_SESSIONS_DIR || '/root/.jcode/sessions';
+const WORKSPACE_DIR = process.env.JCODE_WORKSPACES_DIR || '/root/.jcode-workspaces';
 const VPN_MODES_FILE = '/etc/vpn-modes.json';
 const VPN_STATE_FILE = process.env.VPN_STATE_FILE || '/root/.jcode/vpn-port';
 const PROVIDER_CONFIG = process.env.JCODE_PROVIDER_CONFIG || '/root/.jcode/config.toml';
@@ -379,38 +380,171 @@ async function probeModel(model, providerHint, force = false) {
     modelHealthInflight.delete(cacheKey);
   }
 }
+/* ------------------------------------------------------------------ *
+ * jcode connections
+ *
+ * Every browser WebSocket gets its own SDK connection. The harness allows
+ * exactly one attachment per connection, so a single shared client makes
+ * two open tabs fight over it: history and send then either fail with
+ * `unknown_session` or, worse, land in the other tab's session. A per-tab
+ * client also survives a daemon restart: a closed client is replaced on
+ * the next command and the session is re-attached automatically.
+ * ------------------------------------------------------------------ */
 
-const client = await JcodeClient.connect({ clientName: 'jcode-web/0.1' });
-const sockets = new Set();
-const attached = new Set();
+const clients = new Set();
+
+async function connectJcode() {
+  const c = await JcodeClient.connect({
+    clientName: `jcode-web/${randomUUID().slice(0, 8)}`,
+    requestTimeoutMs: 60000,
+  });
+  clients.add(c);
+  c.on('close', () => clients.delete(c));
+  return c;
+}
+
+function makeConnection(ws) {
+  const conn = {
+    ws,
+    client: null,
+    clientPromise: null,
+    attached: '',
+    attachLock: Promise.resolve(),
+    watcher: null,
+    closed: false,
+  };
+
+  conn.getClient = async () => {
+    if (conn.closed) throw new Error('connection closed');
+    if (conn.client && !conn.client.closed) return conn.client;
+    if (!conn.clientPromise) {
+      conn.clientPromise = connectJcode()
+        .then((c) => {
+          if (conn.closed) {
+            void c.close();
+            throw new Error('connection closed');
+          }
+          conn.client = c;
+          conn.attached = '';
+          return c;
+        })
+        .finally(() => {
+          conn.clientPromise = null;
+        });
+    }
+    return conn.clientPromise;
+  };
+
+  conn.attach = (sessionId) => {
+    const run = async () => {
+      const c = await conn.getClient();
+      const session = await c.attachSession(sessionId);
+      conn.attached = sessionId;
+      conn.watch(sessionId);
+      return session;
+    };
+    // Two concurrent attach_session calls on one connection can interleave
+    // and leave the wrong session attached, so serialise them.
+    const p = conn.attachLock.then(run, run);
+    conn.attachLock = p.then(
+      () => {},
+      () => {},
+    );
+    return p;
+  };
+
+  conn.ensure = (sessionId) =>
+    conn.attached === sessionId ? Promise.resolve(null) : conn.attach(sessionId);
+
+  conn.watch = (sessionId) => {
+    if (conn.watcher?.id === sessionId) return;
+    conn.watcher?.stop();
+    const c = conn.client;
+    if (!c) return;
+    const stream = c.events(sessionId);
+    const watcher = {
+      id: sessionId,
+      stop: () => {
+        watcher.id = '';
+        try {
+          void stream.return?.();
+        } catch {
+          /* already stopped */
+        }
+      },
+    };
+    conn.watcher = watcher;
+    (async () => {
+      try {
+        for await (const ev of stream) {
+          if (!watcher.id) break;
+          wsSend(ws, { type: 'event', sessionId, event: ev });
+          if (ev.ev === 'sessions') wsSend(ws, { type: 'sessions', sessions: ev.sessions });
+          if (ev.ev === 'session_forked' || ev.ev === 'attached') {
+            wsSend(ws, { type: 'sessions', sessions: await c.listSessions() });
+          }
+        }
+      } catch (err) {
+        if (watcher.id) wsSend(ws, { type: 'notice', text: `event stream: ${err.message}` });
+      }
+    })();
+  };
+
+  conn.close = () => {
+    if (conn.closed) return;
+    conn.closed = true;
+    conn.watcher?.stop();
+    const c = conn.client;
+    conn.client = null;
+    if (c) void c.close();
+  };
+
+  return conn;
+}
+
+/* ------------------------------------------------------------------ *
+ * Command layer
+ * ------------------------------------------------------------------ */
+
+const SESSION_ID_RE = /^session_[A-Za-z0-9_]+$/;
+const MAX_MESSAGE_CHARS = 200_000;
 
 function wsSend(ws, obj) {
   if (ws.readyState === 1) ws.send(JSON.stringify(obj));
 }
-function broadcast(obj) {
-  for (const ws of sockets) wsSend(ws, obj);
+
+function requireSessionId(value) {
+  const id = String(value ?? '');
+  if (id.length > 200 || !SESSION_ID_RE.test(id)) throw new Error('invalid session id');
+  return id;
 }
 
-function watchSession(sessionId) {
-  if (attached.has(sessionId)) return;
-  attached.add(sessionId);
-  (async () => {
-    try {
-      for await (const ev of client.events(sessionId)) {
-        broadcast({ type: 'event', sessionId, event: ev });
-        if (ev.ev === 'sessions') broadcast({ type: 'sessions', sessions: ev.sessions });
-        if (ev.ev === 'session_forked' || ev.ev === 'attached') {
-          broadcast({ type: 'sessions', sessions: await client.listSessions() });
-        }
-      }
-    } catch (err) {
-      attached.delete(sessionId);
-      broadcast({ type: 'notice', text: `event stream: ${err.message}` });
-    }
-  })();
+function requireWorkingDir(value) {
+  if (value === undefined || value === null || value === '') return DEFAULT_CWD;
+  const dir = String(value);
+  if (dir.length > 400 || !path.isAbsolute(dir)) throw new Error('invalid working dir');
+  let real;
+  try {
+    real = fs.realpathSync(dir);
+  } catch {
+    throw new Error('working dir not found');
+  }
+  if (!fs.statSync(real).isDirectory()) throw new Error('working dir is not a directory');
+  return real;
 }
 
-async function handleCommand(msg) {
+function requirePort(value) {
+  const port = Number(value);
+  if (!Number.isInteger(port) || port < 0 || port > 65535) throw new Error('invalid port');
+  return port;
+}
+
+async function listSessionsOf(conn) {
+  const c = await conn.getClient();
+  return c.listSessions({ includeArchived: false });
+}
+
+async function handleCommand(conn, msg) {
   const { id, cmd, args = {} } = msg;
   try {
     let result;
@@ -427,12 +561,11 @@ async function handleCommand(msg) {
         );
         break;
       case 'vpn_set': {
-        const port = Number(args.port);
-        if (!Number.isInteger(port) || port < 0) throw new Error('invalid vpn port');
+        const port = requirePort(args.port);
         if (port !== 0 && !readVpnModes().some((m) => m.port === port)) throw new Error('unknown vpn mode');
         fs.writeFileSync(VPN_STATE_FILE, String(port));
         result = { port };
-        broadcast({ type: 'vpn', port });
+        for (const ws of wss.clients) wsSend(ws, { type: 'vpn', port });
         break;
       }
       case 'model_check': {
@@ -443,77 +576,99 @@ async function handleCommand(msg) {
         break;
       }
       case 'list_sessions':
-        result = await client.listSessions({ includeArchived: false });
+        result = await listSessionsOf(conn);
         break;
       case 'create_session':
       case 'new_session': {
-        const cwd = args.workingDir || DEFAULT_CWD;
+        const cwd = requireWorkingDir(args.workingDir);
         let s;
         if (cmd === 'new_session') {
           // jcode reuses the current session when the requested working_dir and
           // system prompt match it. A unique symlink to the real cwd forces a
           // genuinely new session without touching the agent's prompt or files.
-          const linkDir = '/root/.jcode-workspaces';
-          fs.mkdirSync(linkDir, { recursive: true });
-          const link = `${linkDir}/${randomUUID()}`;
-          try { fs.symlinkSync(cwd, link); } catch { /* already exists (uuid collision) */ }
-          // The long-lived bridge client keeps an "active session": calling
-          // createSession on it mutates that session instead of making a new
-          // one. A short-lived fresh client always creates a real new session.
-          const fresh = await JcodeClient.connect({ clientName: `jcode-web-new/${randomUUID()}` });
+          fs.mkdirSync(WORKSPACE_DIR, { recursive: true });
+          const link = path.join(WORKSPACE_DIR, randomUUID());
+          try {
+            fs.symlinkSync(cwd, link);
+          } catch {
+            /* already exists (uuid collision) */
+          }
+          // Long-lived clients keep an "active session": createSession on one
+          // mutates that session instead of making a new one. A short-lived
+          // fresh client always creates a real new session.
+          const fresh = await connectJcode();
           try {
             s = await fresh.createSession({ workingDir: link });
           } finally {
             await fresh.close();
           }
+          await conn.attach(s.session_id);
         } else {
-          s = await client.createSession(cwd);
+          s = await (await conn.getClient()).createSession(cwd);
+          conn.attached = s.session_id;
+          conn.watch(s.session_id);
         }
-        watchSession(s.session_id);
         result = s;
-        broadcast({ type: 'sessions', sessions: await client.listSessions() });
+        wsSend(conn.ws, { type: 'sessions', sessions: await listSessionsOf(conn) });
         break;
       }
       case 'attach':
-        result = await client.attachSession(args.sessionId);
-        watchSession(args.sessionId);
+        result = await conn.attach(requireSessionId(args.sessionId));
         break;
-      case 'detach':
-        await client.detachSession(args.sessionId);
-        attached.delete(args.sessionId);
+      case 'detach': {
+        const sid = requireSessionId(args.sessionId);
+        const c = await conn.getClient();
+        await c.detachSession(sid);
+        if (conn.attached === sid) conn.attached = '';
+        if (conn.watcher?.id === sid) conn.watcher.stop();
         result = { ok: true };
         break;
-      case 'history':
-        result = await client.getHistory(args.sessionId);
+      }
+      case 'history': {
+        const sid = requireSessionId(args.sessionId);
+        await conn.ensure(sid);
+        result = await (await conn.getClient()).getHistory(sid);
         break;
-      case 'send':
-        result = await client.sendMessage(args.sessionId, args.content, { waitForAccept: false });
+      }
+      case 'send': {
+        const sid = requireSessionId(args.sessionId);
+        const content = String(args.content ?? '');
+        if (!content.trim()) throw new Error('empty message');
+        if (content.length > MAX_MESSAGE_CHARS) throw new Error('message too large');
+        await conn.ensure(sid);
+        result = await (await conn.getClient()).sendMessage(sid, content, { waitForAccept: false });
         break;
-      case 'cancel':
-        result = await client.cancel(args.sessionId);
+      }
+      case 'cancel': {
+        const sid = requireSessionId(args.sessionId);
+        await conn.ensure(sid);
+        result = await (await conn.getClient()).cancel(sid);
         break;
+      }
       case 'models': {
+        const sid = requireSessionId(args.sessionId);
+        await conn.ensure(sid);
+        const c = await conn.getClient();
         const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
         let listed = null;
         let listedError = null;
-        for (let attempt = 0; attempt < 3 && !listed; attempt += 1) {
+        for (let attempt = 0; attempt < 4 && !listed; attempt += 1) {
           try {
-            listed = await client.listModels(args.sessionId);
+            listed = await c.listModels(sid);
           } catch (e) {
             // The daemon occasionally refuses to build its catalog while
             // providers are refreshing; retry briefly, then use routes.
             listedError = e;
-            if (attempt < 2) await pause(300 * (attempt + 1));
+            if (attempt < 3) await pause(300 * (attempt + 1));
           }
         }
         let runtime = null;
-        for (let attempt = 0; attempt < 2 && !runtime; attempt += 1) {
+        for (let attempt = 0; attempt < 3 && !runtime; attempt += 1) {
           try {
-            runtime = await client.getRuntimeInfo(args.sessionId);
+            runtime = await c.getRuntimeInfo(sid);
           } catch {
-            // The daemon may be rebuilding its catalog; the listed models are
-            // still useful, so do not fail the whole request.
-            if (attempt < 1) await pause(300);
+            // Listing models is still useful without runtime routes.
+            if (attempt < 2) await pause(300);
           }
         }
         if (!listed && !runtime) throw listedError || new Error('model catalog unavailable');
@@ -529,22 +684,35 @@ async function handleCommand(msg) {
         result = { models: [...byId.values()], current, provider: runtime?.provider || '' };
         break;
       }
-      case 'set_model':
-        result = await client.setModel(args.sessionId, args.model);
+      case 'set_model': {
+        const sid = requireSessionId(args.sessionId);
+        const model = String(args.model || '').trim();
+        if (!model || model.length > 200) throw new Error('invalid model');
+        await conn.ensure(sid);
+        result = await (await conn.getClient()).setModel(sid, model);
         break;
-      case 'set_effort':
-        result = await client.setReasoningEffort(args.sessionId, args.effort);
+      }
+      case 'set_effort': {
+        const sid = requireSessionId(args.sessionId);
+        await conn.ensure(sid);
+        result = await (await conn.getClient()).setReasoningEffort(sid, String(args.effort || ''));
         break;
-      case 'compact':
-        result = await client.compact(args.sessionId);
+      }
+      case 'compact': {
+        const sid = requireSessionId(args.sessionId);
+        await conn.ensure(sid);
+        result = await (await conn.getClient()).compact(sid);
         break;
+      }
       case 'context': {
         // The harness exposes the effective context window through the
         // `context` runtime command. It can refuse while a turn is running,
         // which is fine: the UI retries after the turn finishes.
-        const frame = await client.requestFrame({
+        const sid = requireSessionId(args.sessionId);
+        await conn.ensure(sid);
+        const frame = await (await conn.getClient()).requestFrame({
           req: 'runtime_command',
-          session_id: args.sessionId,
+          session_id: sid,
           command: 'context',
           args: [],
         });
@@ -559,49 +727,83 @@ async function handleCommand(msg) {
         };
         break;
       }
-      case 'permission':
-        result = await client.respondToPermission(args.sessionId, args.requestId, args.decision);
+      case 'permission': {
+        const sid = requireSessionId(args.sessionId);
+        await conn.ensure(sid);
+        result = await (await conn.getClient()).respondToPermission(sid, args.requestId, args.decision);
         break;
-      case 'rename':
-        result = await client.renameSession(args.sessionId, args.title);
-        broadcast({ type: 'sessions', sessions: await client.listSessions() });
+      }
+      case 'rename': {
+        const sid = requireSessionId(args.sessionId);
+        const title = args.title === undefined ? undefined : String(args.title).slice(0, 500);
+        result = await (await conn.getClient()).renameSession(sid, title);
+        wsSend(conn.ws, { type: 'sessions', sessions: await listSessionsOf(conn) });
         break;
+      }
       case 'delete': {
-        const id = args.sessionId;
-        if (!/^session_[A-Za-z0-9_]+$/.test(String(id))) throw new Error('invalid session id');
-        try { await client.detachSession(id); } catch { /* not attached */ }
-        try { await client.archiveSession(id); } catch { /* already archived */ }
+        const sid = requireSessionId(args.sessionId);
+        const c = await conn.getClient();
+        try {
+          await c.detachSession(sid);
+        } catch {
+          /* not attached */
+        }
+        try {
+          await c.archiveSession(sid);
+        } catch {
+          /* already archived */
+        }
         let removed = 0;
         try {
           for (const name of fs.readdirSync(SESSIONS_DIR)) {
-            if (name === id || name.startsWith(`${id}.`)) {
+            if (name === sid || name.startsWith(`${sid}.`)) {
               fs.rmSync(path.join(SESSIONS_DIR, name), { force: true });
               removed++;
             }
           }
-        } catch { /* directory may be missing */ }
-        attached.delete(id);
+        } catch {
+          /* directory may be missing */
+        }
+        if (conn.attached === sid) conn.attached = '';
+        if (conn.watcher?.id === sid) conn.watcher.stop();
         result = { ok: true, removed };
-        broadcast({ type: 'sessions', sessions: await client.listSessions() });
+        wsSend(conn.ws, { type: 'sessions', sessions: await listSessionsOf(conn) });
         break;
       }
-      case 'rewind':
-        result = await client.rewind(args.sessionId, args.index);
+      case 'rewind': {
+        const sid = requireSessionId(args.sessionId);
+        const index = Number(args.index);
+        if (!Number.isInteger(index) || index < 0) throw new Error('invalid index');
+        await conn.ensure(sid);
+        result = await (await conn.getClient()).rewind(sid, index);
         break;
-      case 'clear':
-        result = await client.clear(args.sessionId);
+      }
+      case 'clear': {
+        const sid = requireSessionId(args.sessionId);
+        await conn.ensure(sid);
+        result = await (await conn.getClient()).clear(sid);
         break;
-      case 'runtime':
-        result = await client.getRuntimeInfo(args.sessionId);
+      }
+      case 'runtime': {
+        const sid = requireSessionId(args.sessionId);
+        await conn.ensure(sid);
+        result = await (await conn.getClient()).getRuntimeInfo(sid);
         break;
+      }
       default:
         throw new Error(`unknown command: ${cmd}`);
     }
     return { id, ok: true, result };
   } catch (err) {
-    return { id, ok: false, error: err?.message || String(err) };
+    const message = err?.message || String(err);
+    console.error(`[${new Date().toISOString()}] ${cmd} failed: ${message}`);
+    return { id, ok: false, error: message };
   }
 }
+
+/* ------------------------------------------------------------------ *
+ * HTTP + WebSocket server
+ * ------------------------------------------------------------------ */
 
 const MIME = {
   '.html': 'text/html; charset=utf-8',
@@ -610,32 +812,74 @@ const MIME = {
   '.svg': 'image/svg+xml',
   '.json': 'application/json; charset=utf-8',
   '.ico': 'image/x-icon',
+  '.png': 'image/png',
+  '.woff2': 'font/woff2',
 };
 
-const server = http.createServer((req, res) => {
-  const urlPath = decodeURIComponent((req.url || '/').split('?')[0]);
-  let file = path.join(DIST, urlPath === '/' ? 'index.html' : urlPath);
-  if (!file.startsWith(DIST)) {
+const DIST_ROOT = path.resolve(DIST);
+
+function serveStatic(req, res) {
+  if (req.method !== 'GET' && req.method !== 'HEAD') {
+    res.writeHead(405, { Allow: 'GET, HEAD' }).end();
+    return;
+  }
+  let urlPath;
+  try {
+    urlPath = decodeURIComponent((req.url || '/').split('?')[0]);
+  } catch {
+    res.writeHead(400).end();
+    return;
+  }
+  if (urlPath === '/healthz') {
+    res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+    res.end(JSON.stringify({ ok: true, uptime: Math.round(process.uptime()) }));
+    return;
+  }
+  const rel = urlPath === '/' ? 'index.html' : urlPath.replace(/^\/+/, '');
+  let file = path.resolve(DIST_ROOT, rel);
+  // Directory-boundary check: a plain startsWith() also accepts siblings such
+  // as /root/forks/jcode-web/dist-old.
+  if (file !== DIST_ROOT && !file.startsWith(DIST_ROOT + path.sep)) {
     res.writeHead(403).end();
     return;
   }
-  if (!fs.existsSync(file) || fs.statSync(file).isDirectory()) file = path.join(DIST, 'index.html');
+  try {
+    if (fs.statSync(file).isDirectory()) file = path.join(DIST_ROOT, 'index.html');
+  } catch {
+    file = path.join(DIST_ROOT, 'index.html');
+  }
   if (!fs.existsSync(file)) {
     res.writeHead(404).end('not built');
     return;
   }
   const isIndex = path.basename(file) === 'index.html';
-  res.writeHead(200, {
+  const headers = {
     'Content-Type': MIME[path.extname(file)] || 'application/octet-stream',
-    ...(isIndex ? { 'Cache-Control': 'no-store' } : {}),
-  });
-  fs.createReadStream(file).pipe(res);
-});
+    'X-Content-Type-Options': 'nosniff',
+    'Referrer-Policy': 'no-referrer',
+  };
+  if (isIndex) headers['Cache-Control'] = 'no-store';
+  else if (rel.startsWith('assets/')) headers['Cache-Control'] = 'public, max-age=31536000, immutable';
+  res.writeHead(200, headers);
+  if (req.method === 'HEAD') {
+    res.end();
+    return;
+  }
+  fs.createReadStream(file)
+    .on('error', () => res.destroy())
+    .pipe(res);
+}
 
-const wss = new WebSocketServer({ server, path: '/ws' });
+const server = http.createServer(serveStatic);
+const wss = new WebSocketServer({ server, path: '/ws', maxPayload: 8 * 1024 * 1024 });
+
 wss.on('connection', (ws) => {
-  sockets.add(ws);
-  wsSend(ws, { type: 'hello', server: 'jcode-web', version: '0.1.0' });
+  const conn = makeConnection(ws);
+  let alive = true;
+
+  ws.on('pong', () => {
+    alive = true;
+  });
   ws.on('message', async (raw) => {
     let msg;
     try {
@@ -643,14 +887,44 @@ wss.on('connection', (ws) => {
     } catch {
       return;
     }
-    if (msg && msg.id !== undefined && msg.cmd) {
-      wsSend(ws, await handleCommand(msg));
-    }
+    if (!msg || msg.id === undefined || typeof msg.cmd !== 'string') return;
+    wsSend(ws, await handleCommand(conn, msg));
   });
-  ws.on('close', () => sockets.delete(ws));
-  ws.on('error', () => sockets.delete(ws));
+  ws.on('close', () => conn.close());
+  ws.on('error', () => conn.close());
+
+  const heartbeat = setInterval(() => {
+    if (!alive) {
+      ws.terminate();
+      return;
+    }
+    alive = false;
+    try {
+      ws.ping();
+    } catch {
+      /* socket already closing */
+    }
+  }, 30_000);
+  heartbeat.unref?.();
+  ws.on('close', () => clearInterval(heartbeat));
 });
 
 server.listen(PORT, '127.0.0.1', () => {
   console.log(`jcode-web listening on http://127.0.0.1:${PORT}`);
 });
+
+function shutdown() {
+  server.close(() => process.exit(0));
+  for (const ws of wss.clients) {
+    try {
+      ws.close();
+    } catch {
+      /* ignore */
+    }
+  }
+  for (const c of clients) void c.close();
+  setTimeout(() => process.exit(0), 3000).unref();
+}
+
+process.on('SIGTERM', shutdown);
+process.on('SIGINT', shutdown);

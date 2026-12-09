@@ -10,7 +10,7 @@
   → Node-мост 127.0.0.1:8193   (этот репозиторий, server.mjs)
   → @1jehuang/jcode-sdk → /run/user/0/jcode-api.sock
   → jcode api-bridge → jcode daemon
-  → NanoGPT (https://api.nano-gpt.com/v1)
+  → OpenCode Go (https://opencode.ai/zen/go/v1)
 ```
 
 Память на сервере (замер): `jcode-bridge` + daemon ≈ 113 MB, Node-мост ≈ 21 MB.
@@ -21,9 +21,9 @@
 | Что | Где |
 |---|---|
 | Исходники UI | `/root/forks/jcode-web` |
-| jcode (бинарник v1.0.1) | `/opt/jcode/jcode` → `/usr/local/bin/jcode` |
+| jcode (бинарник v1.0.1) | `/opt/jcode/jcode` → `/usr/local/bin/jcode`; сервис запускается напрямую с `builds/versions/1.0.1` |
 | Состояние и конфиг jcode | `/root/.jcode` |
-| Провайдер NanoGPT | `/root/.jcode/config.toml`, ключ в `config/jcode/provider-nanogpt.env` |
+| Провайдер по умолчанию | OpenCode Go: `/root/.jcode/config.toml`, ключ в `config/jcode/opencode-go.env` |
 | systemd | `jcode-proxy.service`, `jcode-bridge.service`, `jcode-web.service` |
 | VPN | `/etc/vpn-modes.json` (список), `/root/.jcode/vpn-port` (выбранный порт, `0` = прямо) |
 | nginx | `/etc/nginx/sites-enabled/code-fimdi.conf` → `127.0.0.1:8193` |
@@ -50,6 +50,12 @@ node scripts/smoke-model-health.mjs 8193   # ping, models и живая пров
 - `src/styles.css` — тема.
 - `server.mjs` — WebSocket-протокол и список команд (`handleCommand`).
 
+Версия jcode закреплена: `jcode-bridge.service` запускает бинарник 1.0.1 напрямую,
+а в юните стоят `JCODE_NO_UPDATE=1`, `JCODE_NO_AUTO_UPDATE=1`,
+`JCODE_CHECK_UPDATES=0`. Лончер jcode при старте подтягивает свежий релиз
+(1.5.0 не видит ключи из env-файлов и уходит в Claude), поэтому обновляться
+нужно осознанно, а не через рестарт сервиса.
+
 Протокол браузер↔мост: JSON по WebSocket `/ws`.
 Запрос `{ id, cmd, args }`, ответ `{ id, ok, result }`, события `{ type: "event", sessionId, event }`.
 Новая фича = новый `case` в `handleCommand` + вызов в `App.jsx`.
@@ -61,9 +67,9 @@ node scripts/smoke-model-health.mjs 8193   # ping, models и живая пров
 
 | Провайдер | Моделей | Ключ | Статус |
 |---|---|---|---|
-| `nanogpt` | 444 | `config/jcode/provider-nanogpt.env` | работает через `api.nano-gpt.com/v1` |
+| `opencode-go` | 37 | `config/jcode/opencode-go.env` + `jcode login` | основной: подписка OpenCode Go, tool calling проверен |
+| `nanogpt` | 1 (в конфиге) | `config/jcode/provider-nanogpt.env` | баланс почти нулевой, большие контексты получают 402 |
 | `opencode-free` | 83 | нет (keyless) | `429 FreeUsageLimitError` — лимит бесплатного тира |
-| `opencode-go` | 37 | `config/jcode/provider-opencode-go.env` (из старого `pi/auth.json`) + `EnvironmentFile` в юните | `429 GoUsageLimitError`, сброс через ~3 дня; нужен заголовок `x-opencode-session` (прописан) |
 | `llm7` | 2 | нет (keyless) | отвечает на маленькие запросы, но таймаутит на промпте агента ~33 КБ |
 
 `opencode-free` модели берутся из публичного `GET https://opencode.ai/inference/v1/models`
@@ -85,6 +91,31 @@ node scripts/smoke-model-health.mjs 8193   # ping, models и живая пров
   запоминается в `localStorage`, поэтому после перезагрузки страница сама
   открывает её, а `attach` возвращает статус `processing` — индикатор
   восстанавливается даже для уже идущего ответа.
+- В шапке есть индикатор контекста: сколько токенов занято из эффективного
+  окна, процент и разбивка «ответ / из кэша». Цвет меняется на жёлтый после
+  70% и красный после 90%. Данные приходят из runtime-команды `context` и
+  обновляются после каждого хода, смены модели и сжатия.
+
+## Надёжность
+
+- У каждой вкладки браузера **своё** подключение к SDK. В jcode одна сессия
+  attach-ится на одно соединение, поэтому общий клиент на все вкладки приводил
+  к `unknown_session` и отправке сообщений не в ту сессию. Теперь вкладки
+  независимы, а перед каждой командой сессия дотягивается (`ensure`), если
+  соединение пересоздалось.
+- Если демон jcode перезапустился, клиент вкладки переподключается сам, а
+  WebSocket страницы — с экспоненциальной паузой до 15 с; открытая сессия
+  переаттачивается и история перезагружается.
+- У каждого запроса браузер↔мост есть таймаут (45 с, у `send`/`set_model` —
+  60 с). При обрыве соединения все ожидающие промисы отклоняются, поэтому UI
+  не зависает в «отправляю…» навсегда.
+- Отправленное сообщение показывается оптимистично; если мост его не принял,
+  оно убирается из чата, а текст возвращается в поле ввода.
+- Статика отдаётся только из `dist` (проверка по границе каталога, а не по
+  префиксу строки); для ассетов с хэшем — `immutable`-кэш, для `index.html` —
+  `no-store`. Есть `GET /healthz` для мониторинга.
+- Живость WebSocket проверяется ping/pong каждые 30 с: «зависшие» вкладки
+  отключаются, а не держат память.
 
 ## Главная и восстановление сессии
 

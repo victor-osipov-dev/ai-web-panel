@@ -48,6 +48,16 @@ ws.on('open', async () => {
     if (!Array.isArray(sessions) || !sessions.length) fail('no sessions');
     const sid = sessions[0].session_id;
     await call('attach', { sessionId: sid });
+    const history = await call('history', { sessionId: sid });
+    const messages = Array.isArray(history) ? history : history?.messages || [];
+    if (!messages.length) fail('history is empty for the first session');
+    try {
+      const ctx = await call('context', { sessionId: sid });
+      if (!ctx?.contextWindow) fail('context returned no window');
+    } catch (e) {
+      // A running turn legitimately refuses runtime commands for a moment.
+      console.error(`warning: context command unavailable (${e.message})`);
+    }
     let listed = null;
     let listedError = null;
     for (let attempt = 0; attempt < 5 && !listed; attempt += 1) {
@@ -62,7 +72,7 @@ ws.on('open', async () => {
     let provider;
     if (listed?.current) {
       model = forcedModel || listed.current;
-      provider = forcedModel ? 'nanogpt' : listed.provider || '';
+      provider = listed.provider || '';
     } else {
       // Catalog rebuilds are occasionally flaky in the daemon; fall back to
       // the configured default so a deploy is not rolled back for that.
@@ -72,7 +82,7 @@ ws.on('open', async () => {
       const dp = config.match(/^\s*default_provider\s*=\s*"([^"]+)"/m);
       if (!dm) throw listedError || new Error('models unavailable');
       model = forcedModel || dm[1];
-      provider = forcedModel ? 'nanogpt' : dp?.[1] || '';
+      provider = dp?.[1] || '';
       console.error('warning: model catalog unavailable, using config default');
     }
     const health = await call('model_check', { model, provider, force: true });

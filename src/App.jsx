@@ -512,6 +512,9 @@ export default function App() {
   const pending = useRef(new Map());
   const activeRef = useRef('');
   const providerRef = useRef('');
+  const openSeq = useRef(0);
+  const modelSeq = useRef(0);
+  const creatingRef = useRef(false);
   const chatRef = useRef(null);
   const stickRef = useRef(true);
   const taRef = useRef(null);
@@ -524,8 +527,12 @@ export default function App() {
     let number = 0;
     history.forEach((m, index) => {
       if (m.role !== 'user') return;
+      const text = String(m.content ?? '');
+      // The first message of every session is the injected <system-reminder>
+      // block, and tool results also have role "user" on some providers.
+      if (!text.trim() || text.startsWith('<system-reminder>')) return;
       number += 1;
-      out.push({ index, number, text: String(m.content ?? '') });
+      out.push({ index, number, text });
     });
     return out;
   }, [history]);
@@ -546,12 +553,35 @@ export default function App() {
     providerRef.current = modelProvider;
   }, [modelProvider]);
 
-  const call = useCallback((cmd, args = {}) => {
+  const call = useCallback((cmd, args = {}, timeoutMs = 45000) => {
     const id = ++seq.current;
     return new Promise((resolve, reject) => {
-      pending.current.set(id, { resolve, reject });
-      wsRef.current?.send(JSON.stringify({ id, cmd, args }));
+      const ws = wsRef.current;
+      if (!ws || ws.readyState !== 1) {
+        reject(new Error('нет соединения с панелью'));
+        return;
+      }
+      const timer = setTimeout(() => {
+        pending.current.delete(id);
+        reject(new Error(`таймаут запроса: ${cmd}`));
+      }, timeoutMs);
+      pending.current.set(id, { resolve, reject, timer });
+      try {
+        ws.send(JSON.stringify({ id, cmd, args }));
+      } catch (e) {
+        clearTimeout(timer);
+        pending.current.delete(id);
+        reject(e);
+      }
     });
+  }, []);
+
+  const settlePending = useCallback((error) => {
+    for (const [, p] of pending.current) {
+      clearTimeout(p.timer);
+      p.reject(error);
+    }
+    pending.current.clear();
   }, []);
 
   const refreshSessions = useCallback(async () => {
@@ -581,15 +611,17 @@ export default function App() {
 
   const changeVpn = useCallback(
     async (port) => {
+      const prev = vpnPort;
       setVpnPort(port);
       try {
         await call('vpn_set', { port });
         setNotice(`VPN: ${vpnModes.find((m) => m.port === port)?.name || port}`);
       } catch (e) {
+        setVpnPort((cur) => (cur === port ? prev : cur));
         setNotice(String(e.message || e));
       }
     },
-    [call, vpnModes],
+    [call, vpnModes, vpnPort],
   );
 
   const checkModel = useCallback(
@@ -629,6 +661,23 @@ export default function App() {
     [call],
   );
 
+  const loadHistory = useCallback(
+    async (sessionId) => {
+      if (!sessionId) return;
+      try {
+        const h = await call('history', { sessionId });
+        if (sessionId !== activeRef.current) return;
+        const messages = Array.isArray(h) ? h : h?.messages || [];
+        setHistory(messages);
+        const usage = lastHistoryUsage(messages, providerRef.current);
+        if (usage) setContextUsage(usage);
+      } catch {
+        // A running turn can refuse history; the next event reloads it.
+      }
+    },
+    [call],
+  );
+
   const compactNow = useCallback(async () => {
     if (!activeRef.current || compacting) return;
     setCompacting(true);
@@ -645,6 +694,7 @@ export default function App() {
   const openSession = useCallback(
     async (id) => {
       if (!id) return;
+      const token = (openSeq.current += 1);
       activeRef.current = id;
       setActiveId(id);
       setMenuOpen(false);
@@ -658,13 +708,16 @@ export default function App() {
       stickRef.current = true;
       try {
         const info = await call('attach', { sessionId: id });
+        if (token !== openSeq.current) return;
         setModelBusy(isBusyStatus(info?.status));
         storeSavedSession(id);
         const h = await call('history', { sessionId: id });
+        if (token !== openSeq.current) return;
         const messages = Array.isArray(h) ? h : h?.messages || [];
         setHistory(messages);
         try {
           const m = await call('models', { sessionId: id });
+          if (token !== openSeq.current) return;
           setModels(Array.isArray(m?.models) ? m.models : []);
           setCurrentModel(m?.current || '');
           const provider = m?.provider || '';
@@ -676,13 +729,20 @@ export default function App() {
         }
         refreshContext(id);
       } catch (e) {
+        if (token !== openSeq.current) return;
         setNotice(String(e.message || e));
+        // The session could not be opened (deleted, daemon down): do not leave
+        // the UI on an empty chat that silently drops every message.
+        activeRef.current = '';
+        setActiveId('');
+        storeSavedSession('');
       }
     },
     [call, refreshContext],
   );
 
   const goHome = useCallback(() => {
+    openSeq.current += 1;
     activeRef.current = '';
     setActiveId('');
     setHistory([]);
@@ -699,36 +759,64 @@ export default function App() {
 
   useEffect(() => {
     const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const ws = new WebSocket(`${proto}//${location.host}/ws`);
-    wsRef.current = ws;
+    let ws = null;
+    let stopped = false;
+    let reconnectTimer = 0;
+    let attempt = 0;
 
-    ws.onopen = async () => {
-      const list = await refreshSessions();
-      call('vpn_modes')
-        .then((r) => {
-          setVpnModes(r?.modes || []);
-          setVpnPort(r?.current || 0);
-          runVpnCheck();
-        })
-        .catch(() => {});
-      const saved = readSavedSession();
-      if (saved && !activeRef.current && list.some((s) => s.session_id === saved)) {
-        await openSession(saved);
-      } else if (saved && !list.some((s) => s.session_id === saved)) {
-        storeSavedSession('');
-      }
-      setRestoring(false);
-    };
-    ws.onclose = () => {
-      setRestoring(false);
-      setNotice('connection lost — reload the page');
-    };
-    ws.onerror = () => {
-      setRestoring(false);
-      setNotice('websocket error');
+    const scheduleReconnect = () => {
+      if (stopped) return;
+      const delay = Math.min(15000, 1000 * 2 ** Math.min(attempt, 4));
+      attempt += 1;
+      clearTimeout(reconnectTimer);
+      reconnectTimer = setTimeout(connect, delay);
     };
 
-    ws.onmessage = (event) => {
+    const connect = () => {
+      if (stopped) return;
+      ws = new WebSocket(`${proto}//${location.host}/ws`);
+      wsRef.current = ws;
+
+      ws.onopen = async () => {
+        attempt = 0;
+        setNotice('');
+        const list = await refreshSessions();
+        call('vpn_modes')
+          .then((r) => {
+            setVpnModes(r?.modes || []);
+            setVpnPort(r?.current || 0);
+            runVpnCheck();
+          })
+          .catch(() => {});
+        if (activeRef.current && list.some((s) => s.session_id === activeRef.current)) {
+          // Re-attach after a reconnect so streaming resumes in this tab.
+          await openSession(activeRef.current);
+        } else if (!activeRef.current) {
+          const saved = readSavedSession();
+          if (saved && list.some((s) => s.session_id === saved)) {
+            await openSession(saved);
+          } else if (saved) {
+            storeSavedSession('');
+          }
+        }
+        setRestoring(false);
+      };
+      ws.onclose = () => {
+        if (wsRef.current === ws) wsRef.current = null;
+        settlePending(new Error('соединение с панелью потеряно'));
+        setRestoring(false);
+        if (stopped) return;
+        setNotice('соединение с панелью потеряно — переподключаюсь…');
+        scheduleReconnect();
+      };
+      ws.onerror = () => {
+        /* onclose follows and schedules the reconnect */
+      };
+
+      ws.onmessage = onMessage;
+    };
+
+    const onMessage = (event) => {
       let msg;
       try {
         msg = JSON.parse(event.data);
@@ -738,6 +826,7 @@ export default function App() {
       if (msg.id !== undefined && pending.current.has(msg.id)) {
         const p = pending.current.get(msg.id);
         pending.current.delete(msg.id);
+        clearTimeout(p.timer);
         if (msg.ok) p.resolve(msg.result);
         else p.reject(new Error(msg.error || 'request failed'));
         return;
@@ -857,6 +946,9 @@ export default function App() {
           setStatus(ev.message || ev.reason || '');
           setDraft(emptyDraft());
           setModelBusy(false);
+          // The daemon may have persisted a partial answer or the user message
+          // for the failed turn, so re-sync instead of keeping a stale view.
+          loadHistory(activeRef.current);
           refreshContext(activeRef.current);
           break;
         default:
@@ -864,11 +956,20 @@ export default function App() {
       }
     };
 
+    connect();
+
     return () => {
-      ws.close();
+      stopped = true;
+      clearTimeout(reconnectTimer);
+      settlePending(new Error('страница закрыта'));
+      try {
+        ws?.close();
+      } catch {
+        /* already closed */
+      }
       wsRef.current = null;
     };
-  }, [refreshSessions, openSession, runVpnCheck, refreshContext]);
+  }, [refreshSessions, openSession, runVpnCheck, refreshContext, settlePending, loadHistory]);
 
   useEffect(() => {
     const el = chatRef.current;
@@ -883,14 +984,14 @@ export default function App() {
   }, [notice]);
 
   useEffect(() => {
-    if (!currentModel) return;
+    if (!currentModel || !activeId) return;
     const provider = modelProvider || models.find((m) => m.id === currentModel)?.provider || '';
     const t = setTimeout(() => checkModel(currentModel, provider, false), 500);
     return () => clearTimeout(t);
-  }, [currentModel, modelProvider, models, checkModel]);
+  }, [currentModel, modelProvider, models, checkModel, activeId]);
 
   useEffect(() => {
-    if (!currentModel) return;
+    if (!currentModel || !activeId) return;
     const tick = () => {
       if (document.visibilityState !== 'visible') return;
       const provider = modelProvider || models.find((m) => m.id === currentModel)?.provider || '';
@@ -898,7 +999,7 @@ export default function App() {
     };
     const id = setInterval(tick, 60000);
     return () => clearInterval(id);
-  }, [currentModel, modelProvider, models, checkModel]);
+  }, [currentModel, modelProvider, models, checkModel, activeId]);
 
   useEffect(() => {
     const el = taRef.current;
@@ -913,49 +1014,55 @@ export default function App() {
   const send = async () => {
     const text = input.trim();
     if (!text || !activeId) return;
+    const target = activeId;
+    const temp = `tmp-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
     setInput('');
-    setHistory((h) => [...h, { role: 'user', content: text }]);
+    setHistory((h) => [...h, { role: 'user', content: text, _tmp: temp }]);
     setDraft(emptyDraft());
     try {
-      await call('send', { sessionId: activeId, content: text });
+      // 60 s: the bridge may have to re-attach a session after a daemon
+      // restart before the message is accepted.
+      await call('send', { sessionId: target, content: text }, 60000);
     } catch (e) {
+      // The optimistic message never reached the daemon; drop it and give the
+      // text back so nothing is lost.
+      setHistory((h) => h.filter((m) => m._tmp !== temp));
+      setInput((cur) => cur || text);
       setNotice(String(e.message || e));
     }
   };
 
   const newSession = async () => {
+    if (creatingRef.current) return;
+    creatingRef.current = true;
+    setNotice('создаю сессию…');
     try {
-      setNotice('создаю сессию…');
-      const s = await call('new_session', { workingDir: '/root' });
+      const s = await call('new_session', { workingDir: '/root' }, 60000);
       const id = s?.session_id || s?.session?.session_id;
       if (!id) throw new Error('сервер не вернул id новой сессии');
-      // Switch immediately, before any optional cleanup step can fail.
-      activeRef.current = id;
-      setActiveId(id);
-      setMenuOpen(false);
-      setHistory([]);
-      setDraft(emptyDraft());
-      stickRef.current = true;
-      await call('attach', { sessionId: id });
-      await refreshSessions();
       await openSession(id);
+      await refreshSessions();
       setNotice(`новая сессия: ${id}`);
     } catch (e) {
       setNotice(`не удалось создать сессию: ${e.message || e}`);
+    } finally {
+      creatingRef.current = false;
     }
   };
 
   const saveEdit = async () => {
-    if (!editingId) return;
+    const id = editingId;
+    if (!id) return;
     const title = editTitle.trim();
+    // Clear before awaiting: the input's onBlur fires after Enter and would
+    // otherwise send the same rename twice.
+    setEditingId('');
+    setEditTitle('');
     try {
-      await call('rename', { sessionId: editingId, title: title || undefined });
+      await call('rename', { sessionId: id, title: title || undefined });
       await refreshSessions();
     } catch (e) {
       setNotice(String(e.message || e));
-    } finally {
-      setEditingId('');
-      setEditTitle('');
     }
   };
 
@@ -964,6 +1071,7 @@ export default function App() {
     try {
       await call('delete', { sessionId: s.session_id });
       if (activeRef.current === s.session_id) {
+        openSeq.current += 1;
         activeRef.current = '';
         setActiveId('');
         setHistory([]);
@@ -985,11 +1093,34 @@ export default function App() {
         requestId: permission.requestId,
         decision,
       });
+      setPermission(null);
     } catch (e) {
+      // Keep the prompt visible so the decision can be retried.
       setNotice(String(e.message || e));
     }
-    setPermission(null);
   };
+
+  const changeModel = useCallback(
+    async (model, provider) => {
+      if (!activeId || !model) return;
+      const token = (modelSeq.current += 1);
+      const prevModel = currentModel;
+      const prevProvider = modelProvider;
+      setCurrentModel(model);
+      if (provider) setModelProvider(provider);
+      checkModel(model, provider || modelProvider, true);
+      try {
+        await call('set_model', { sessionId: activeId, model }, 60000);
+      } catch (e) {
+        if (token === modelSeq.current) {
+          setCurrentModel(prevModel);
+          setModelProvider(prevProvider);
+        }
+        setNotice(String(e.message || e));
+      }
+    },
+    [activeId, currentModel, modelProvider, call, checkModel],
+  );
 
   return (
     <div className="app">
@@ -1109,14 +1240,7 @@ export default function App() {
             provider={modelProvider}
             health={modelHealth}
             checking={modelChecking}
-            onChange={(model, provider) => {
-              setCurrentModel(model);
-              if (provider) setModelProvider(provider);
-              checkModel(model, provider || modelProvider, true);
-              call('set_model', { sessionId: activeId, model }).catch((err) =>
-                setNotice(String(err.message || err)),
-              );
-            }}
+            onChange={changeModel}
             onCheck={checkModel}
           />
           <ContextMeter usage={contextUsage} contextWindow={contextWindow} provider={modelProvider} />
@@ -1128,7 +1252,10 @@ export default function App() {
           >
             {compacting ? 'сжимаю…' : 'сжать'}
           </button>
-          <button onClick={() => call('cancel', { sessionId: activeId })} title="остановить">
+          <button
+            onClick={() => call('cancel', { sessionId: activeId }).catch((e) => setNotice(String(e.message || e)))}
+            title="остановить"
+          >
             стоп
           </button>
         </header>
@@ -1193,7 +1320,12 @@ export default function App() {
               </div>
               {draft.usage && (
                 <div className="usage">
-                  in {draft.usage.input} · out {draft.usage.output} · cache {draft.usage.cache_read_input || 0}
+                  in{' '}
+                  {Number(draft.usage.input ?? draft.usage.prompt_tokens ?? 0).toLocaleString()} · out{' '}
+                  {Number(draft.usage.output ?? draft.usage.output_tokens ?? 0).toLocaleString()} · cache{' '}
+                  {Number(
+                    draft.usage.cache_read_input ?? draft.usage.cache_read_input_tokens ?? 0,
+                  ).toLocaleString()}
                 </div>
               )}
             </div>

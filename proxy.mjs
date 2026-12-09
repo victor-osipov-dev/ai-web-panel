@@ -23,40 +23,74 @@ function socks5(host, port, upstreamPort) {
     const socket = net.connect(upstreamPort, '127.0.0.1');
     let stage = 0;
     let buf = Buffer.alloc(0);
+    let settled = false;
+
+    const cleanup = () => {
+      socket.removeAllListeners('data');
+      socket.removeAllListeners('timeout');
+    };
     const fail = (msg) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
       socket.destroy();
       reject(new Error(msg));
     };
+    const succeed = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      socket.setTimeout(0);
+      resolve(socket);
+    };
+    const sendConnect = () => {
+      stage = 2;
+      const h = Buffer.from(host);
+      socket.write(Buffer.concat([
+        Buffer.from([0x05, 0x01, 0x00, 0x03, h.length]), h,
+        Buffer.from([(port >> 8) & 0xff, port & 0xff]),
+      ]));
+    };
 
+    // A dead VPN port must not hang provider requests forever.
+    socket.setTimeout(10_000, () => fail('socks connect timeout'));
     socket.on('connect', () => {
       socket.write(Buffer.from([0x05, 0x02, 0x00, 0x02]));
     });
-    socket.on('error', (e) => reject(e));
+    socket.on('error', (e) => {
+      if (settled) {
+        socket.destroy();
+        return;
+      }
+      fail(e.message || String(e));
+    });
     socket.on('data', (chunk) => {
       buf = Buffer.concat([buf, chunk]);
       if (stage === 0) {
         if (buf.length < 2) return;
         if (buf[0] !== 0x05) return fail('bad socks greeting');
-        if (buf[1] === 0xff) return fail('no acceptable socks method');
+        const method = buf[1];
+        if (method === 0xff) return fail('no acceptable socks method');
         buf = buf.subarray(2);
         stage = 1;
-        const u = Buffer.from(SOCKS_USER);
-        const p = Buffer.from(SOCKS_PASS);
-        socket.write(Buffer.concat([
-          Buffer.from([0x01, u.length]), u,
-          Buffer.from([p.length]), p,
-        ]));
+        if (method === 0x02) {
+          const u = Buffer.from(SOCKS_USER);
+          const p = Buffer.from(SOCKS_PASS);
+          socket.write(Buffer.concat([
+            Buffer.from([0x01, u.length]), u,
+            Buffer.from([p.length]), p,
+          ]));
+        } else {
+          // The server chose "no authentication"; sending an auth frame here
+          // desynchronises the handshake.
+          sendConnect();
+        }
       }
       if (stage === 1) {
         if (buf.length < 2) return;
         if (buf[1] !== 0) return fail('socks auth failed');
         buf = buf.subarray(2);
-        stage = 2;
-        const h = Buffer.from(host);
-        socket.write(Buffer.concat([
-          Buffer.from([0x05, 0x01, 0x00, 0x03, h.length]), h,
-          Buffer.from([(port >> 8) & 0xff, port & 0xff]),
-        ]));
+        sendConnect();
       }
       if (stage === 2) {
         if (buf.length < 4) return;
@@ -68,10 +102,8 @@ function socks5(host, port, upstreamPort) {
         else if (atyp === 4) need = 4 + 16 + 2;
         else return fail('bad socks reply');
         if (buf.length < need) return;
-        stage = 3;
-        socket.removeAllListeners('data');
         if (buf.length > need) socket.unshift(buf.subarray(need));
-        resolve(socket);
+        succeed();
       }
     });
   });
@@ -79,8 +111,20 @@ function socks5(host, port, upstreamPort) {
 
 function directConnect(host, port) {
   return new Promise((resolve, reject) => {
-    const s = net.connect(port, host, () => resolve(s));
-    s.on('error', reject);
+    const s = net.connect(port, host);
+    const timer = setTimeout(() => {
+      s.destroy();
+      reject(new Error('connect timeout'));
+    }, 10_000);
+    s.once('connect', () => {
+      clearTimeout(timer);
+      s.setTimeout(0);
+      resolve(s);
+    });
+    s.once('error', (e) => {
+      clearTimeout(timer);
+      reject(e);
+    });
   });
 }
 
@@ -121,8 +165,14 @@ async function checkUpstream(port, host = 'api.nano-gpt.com') {
 
 function readJson(req) {
   return new Promise((resolve, reject) => {
+    const MAX_BODY = 64 * 1024;
     let body = '';
-    req.on('data', (chunk) => { body += chunk; });
+    req.on('data', (chunk) => {
+      body += chunk;
+      if (body.length > MAX_BODY) {
+        req.destroy(new Error('request body too large'));
+      }
+    });
     req.on('end', () => {
       try { resolve(JSON.parse(body || '{}')); } catch (e) { reject(e); }
     });
@@ -150,6 +200,10 @@ const server = http.createServer(async (req, res) => {
 server.on('connect', async (req, client, head) => {
   const [host, portStr] = (req.url || '').split(':');
   const port = Number(portStr || 443);
+  if (!host || !Number.isInteger(port) || port <= 0 || port > 65535) {
+    client.end('HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n');
+    return;
+  }
   const upstream = currentUpstream();
   let remote;
   try {
@@ -165,6 +219,8 @@ server.on('connect', async (req, client, head) => {
   client.pipe(remote).pipe(client);
   client.on('error', () => remote.destroy());
   remote.on('error', () => client.destroy());
+  client.on('close', () => remote.destroy());
+  remote.on('close', () => client.destroy());
 });
 
 server.listen(PORT, HOST, () => {
