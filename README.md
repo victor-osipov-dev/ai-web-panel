@@ -33,9 +33,10 @@
 ```bash
 cd /root/forks/jcode-web
 npm run dev            # Vite dev-сервер
-npm run build          # собрать dist/ (164 КБ)
+npm run build          # собрать dist/ (≈170 КБ)
 systemctl restart jcode-web
 node scripts/smoke-model-health.mjs 8193   # ping, models и живая проверка модели
+node scripts/smoke-multitab.mjs 8193       # изоляция двух вкладок, history, /healthz
 ```
 
 - `src/App.jsx` — весь UI (сессии, чат, стриминг, инструменты, разрешения).
