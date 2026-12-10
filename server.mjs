@@ -6,6 +6,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { WebSocketServer } from 'ws';
 import { JcodeClient } from '@1jehuang/jcode-sdk';
+import { estimateCompactedTokens, messageBytes } from './src/context.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DIST = path.join(__dirname, 'dist');
@@ -757,13 +758,39 @@ function buildHistoryIndex(sessionId) {
   const byContent = new Map();
   const toolById = new Map();
   const toolByContent = new Map();
-  let messages;
+  const messages = [];
+  const seen = new Set();
+  const add = (message) => {
+    if (!message) return;
+    if (message.id) {
+      if (seen.has(message.id)) return;
+      seen.add(message.id);
+    }
+    messages.push(message);
+  };
+  // The snapshot is periodically written; the journal has the newest turns
+  // (including the answer produced seconds ago). Read both so a fresh reply is
+  // still enriched and its reasoning can be separated from the answer.
   try {
     const file = path.join(SESSIONS_DIR, `${sessionId}.json`);
     const data = JSON.parse(fs.readFileSync(file, 'utf8'));
-    messages = Array.isArray(data.messages) ? data.messages : [];
+    for (const message of Array.isArray(data.messages) ? data.messages : []) add(message);
   } catch {
-    return { byContent, toolByContent };
+    /* the journal below may still have the transcript */
+  }
+  try {
+    const journal = fs.readFileSync(path.join(SESSIONS_DIR, `${sessionId}.journal.jsonl`), 'utf8');
+    for (const line of journal.split('\n')) {
+      if (!line.includes('append_messages')) continue;
+      try {
+        const entry = JSON.parse(line);
+        for (const message of entry?.append_messages || []) add(message);
+      } catch {
+        /* ignore a torn line */
+      }
+    }
+  } catch {
+    /* no journal for old sessions */
   }
   const push = (map, key, value) => {
     const list = map.get(key);
@@ -777,22 +804,29 @@ function buildHistoryIndex(sessionId) {
     for (const part of parts) {
       if (part?.type === 'tool_use' && part.id) toolById.set(part.id, part.name || 'tool');
     }
-    const text = normalizeHistoryText(contentText(message.content));
-    const reasoning = normalizeHistoryText(
-      parts
-        .filter((p) => p?.type === 'reasoning')
-        .map((p) => p.text || '')
-        .join(''),
-    );
-    if (text) push(byContent, `${message.role}\u0000${text}`, { timestamp, usage: message.token_usage });
+    const rawText = contentText(message.content);
+    const rawReasoning = parts
+      .filter((p) => p?.type === 'reasoning')
+      .map((p) => p.text || '')
+      .join('');
+    const text = normalizeHistoryText(rawText);
+    const reasoning = normalizeHistoryText(rawReasoning);
+    const payload = {
+      timestamp,
+      usage: message.token_usage,
+      reasoning: rawReasoning,
+      answer: rawText,
+    };
+    if (text) push(byContent, `${message.role}\u0000${text}`, payload);
     if (reasoning) {
-      push(byContent, `${message.role}\u0000${reasoning}`, { timestamp, usage: message.token_usage });
+      push(byContent, `${message.role}\u0000${reasoning}`, payload);
     }
     if (text && reasoning) {
-      push(byContent, `${message.role}\u0000${reasoning}\n${text}`, {
-        timestamp,
-        usage: message.token_usage,
-      });
+      // Both parts are already whitespace-normalised, so join them with a
+      // space: the SDK's italic reasoning renderer collapses its newlines.
+      // `getHistory` puts reasoning first; `peekSession` puts the answer first.
+      push(byContent, `${message.role}\u0000${reasoning} ${text}`, payload);
+      push(byContent, `${message.role}\u0000${text} ${reasoning}`, payload);
     }
     for (const part of parts) {
       if (part?.type !== 'tool_result') continue;
@@ -829,10 +863,70 @@ function enrichHistory(messages, sessionId) {
       if (hit) {
         if (!message.timestamp) message.timestamp = hit.timestamp;
         if (!message.token_usage && hit.usage) message.token_usage = hit.usage;
+        if (message.role === 'assistant' && hit.reasoning) {
+          // The SDK renders reasoning as italic text before the answer. Move
+          // it to the collapsible "размышление" row and keep only the answer
+          // in the message body.
+          message.reasoning = hit.reasoning;
+          message.content = hit.answer || '';
+        }
       }
     }
   }
   return messages;
+}
+
+/* ------------------------------------------------------------------ *
+ * Compaction state
+ *
+ * After a compaction the session keeps a summary plus the last N active
+ * messages. The last assistant row in that tail still carries the prompt
+ * size of the pre-compaction turn (often ~270k), which made the panel claim
+ * 27% while the daemon itself saw 2.5%. The journal stores the summary and
+ * the compacted count, so the same estimate as the daemon can be rebuilt:
+ * (summary_bytes + active_message_bytes) / 4 + system overhead.
+ * ------------------------------------------------------------------ */
+
+function compactionSnapshot(sessionId, contextWindow) {
+  try {
+    const file = path.join(SESSIONS_DIR, `${sessionId}.json`);
+    const data = JSON.parse(fs.readFileSync(file, 'utf8'));
+    const messages = Array.isArray(data.messages) ? data.messages : [];
+    let compaction = null;
+    try {
+      const journal = fs.readFileSync(path.join(SESSIONS_DIR, `${sessionId}.journal.jsonl`), 'utf8');
+      for (const line of journal.split('\n')) {
+        if (!line.includes('"compaction"')) continue;
+        try {
+          const entry = JSON.parse(line);
+          const value = entry?.meta?.compaction;
+          if (value && Number.isFinite(Number(value.compacted_count))) compaction = value;
+        } catch {
+          /* a torn journal line is not fatal */
+        }
+      }
+    } catch {
+      return null;
+    }
+    if (!compaction) return null;
+    const compacted = Math.max(
+      0,
+      Math.min(Number(compaction.compacted_count) || 0, messages.length),
+    );
+    if (!compacted) return null;
+    const active = messages.slice(compacted);
+    const activeBytes = active.reduce((sum, message) => sum + messageBytes(message), 0);
+    const summaryBytes = Buffer.byteLength(String(compaction.summary_text || ''), 'utf8');
+    return {
+      compacted: true,
+      usedTokens: estimateCompactedTokens({ summaryBytes, activeBytes, contextWindow }),
+      activeMessages: active.length,
+      compactedMessages: compacted,
+      totalMessages: messages.length,
+    };
+  } catch {
+    return null;
+  }
 }
 
 async function handleCommand(conn, msg) {
@@ -1052,10 +1146,12 @@ async function handleCommand(conn, msg) {
           throw new Error(frame?.message || 'context unavailable');
         }
         const data = frame.data || {};
+        const contextWindow = Number(data.context_window) || 0;
         result = {
-          contextWindow: Number(data.context_window) || 0,
+          contextWindow,
           messageCount: Array.isArray(data.messages) ? data.messages.length : 0,
           toolCount: Array.isArray(data.current_tools) ? data.current_tools.length : 0,
+          ...(compactionSnapshot(sid, contextWindow) || {}),
         };
         break;
       }

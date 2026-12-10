@@ -1,9 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { parseInline } from '../src/markdown.js';
+import { parseBlocks, parseInline } from '../src/markdown.js';
 
 const shape = (nodes) =>
-  nodes.map((n) => (typeof n === 'string' ? n : { [n.kind]: shape(n.children) }));
+  nodes.map((n) => {
+    if (typeof n === 'string') return n;
+    if (n.kind === 'code') return { code: n.text };
+    if (n.kind === 'link') return { link: n.href, children: shape(n.children) };
+    return { [n.kind]: shape(n.children) };
+  });
 
 const s = (text) => shape(parseInline(text));
 
@@ -82,7 +87,75 @@ test('multiple spans and text between', () => {
   ]);
 });
 
-test('code-ish text is not special to the inline parser', () => {
-  // Fences are handled by RichText before inline parsing.
-  assert.deepEqual(s('run `a * b` now'), ['run `a * b` now']);
+test('inline code survives emphasis characters', () => {
+  assert.deepEqual(s('run `a * b` now'), ['run ', { code: 'a * b' }, ' now']);
+  assert.deepEqual(s('`**x**`'), [{ code: '**x**' }]);
+});
+
+test('only safe links are rendered', () => {
+  assert.deepEqual(s('[docs](https://example.test/a)'), [
+    { link: 'https://example.test/a', children: ['docs'] },
+  ]);
+  assert.deepEqual(s('[bad](javascript:alert(1))'), ['[bad](javascript:alert(1))']);
+  assert.deepEqual(s('plain [not a link] text'), ['plain [not a link] text']);
+});
+
+test('block: paragraphs and headings', () => {
+  assert.deepEqual(parseBlocks('# Title\n\nfirst line\nsecond line'), [
+    { kind: 'heading', level: 1, text: 'Title' },
+    { kind: 'paragraph', text: 'first line\nsecond line' },
+  ]);
+});
+
+test('block: unordered list with nesting and tasks', () => {
+  const blocks = parseBlocks('- one\n  - two\n- [x] done\n- [ ] todo');
+  assert.equal(blocks.length, 1);
+  assert.equal(blocks[0].kind, 'list');
+  assert.deepEqual(
+    blocks[0].items.map((item) => [item.depth, item.text, item.checked]),
+    [
+      [0, 'one', null],
+      [1, 'two', null],
+      [0, 'done', true],
+      [0, 'todo', false],
+    ],
+  );
+});
+
+test('block: ordered list keeps its numbers', () => {
+  const blocks = parseBlocks('1. first\n2. second');
+  assert.equal(blocks[0].kind, 'list');
+  assert.deepEqual(
+    blocks[0].items.map((item) => item.marker),
+    ['1.', '2.'],
+  );
+  assert.ok(blocks[0].items.every((item) => item.ordered));
+});
+
+test('block: fenced code keeps language and body', () => {
+  assert.deepEqual(parseBlocks('before\n```js\nconst a = 1;\n```\nafter'), [
+    { kind: 'paragraph', text: 'before' },
+    { kind: 'code', lang: 'js', code: 'const a = 1;' },
+    { kind: 'paragraph', text: 'after' },
+  ]);
+});
+
+test('block: an unclosed fence becomes a growing code block', () => {
+  assert.deepEqual(parseBlocks('```diff\n+added\n-removed'), [
+    { kind: 'code', lang: 'diff', code: '+added\n-removed' },
+  ]);
+});
+
+test('block: blockquote, table and rule', () => {
+  const blocks = parseBlocks('> quoted\n> line\n\n| a | b |\n| --- | --- |\n| 1 | 2 |\n\n---');
+  assert.deepEqual(blocks[0], { kind: 'quote', lines: ['quoted', 'line'] });
+  assert.deepEqual(blocks[1], { kind: 'table', header: ['a', 'b'], rows: [['1', '2']] });
+  assert.deepEqual(blocks[2], { kind: 'hr' });
+});
+
+test('block: a horizontal rule does not swallow a list bullet', () => {
+  assert.deepEqual(parseBlocks('- item\n---'), [
+    { kind: 'list', items: [{ ordered: false, marker: '•', depth: 0, text: 'item', checked: null }] },
+    { kind: 'hr' },
+  ]);
 });

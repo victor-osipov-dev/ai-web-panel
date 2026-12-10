@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { parseInline } from './markdown.js';
+import { RichText, ToolOutput } from './RichText.jsx';
+import { diffStats, diffTotals, looksLikeDiff } from './highlight.js';
 
 const emptyDraft = () => ({ text: '', reasoning: '', tools: [], usage: null });
 const ACTIVE_SESSION_KEY = 'jcode.activeSession';
@@ -94,6 +95,41 @@ function toolLabel(value) {
   return String(value.name || value.tool || value.tool_name || '');
 }
 
+// The daemon refuses a manual compaction below 10% with a human-readable
+// status block. Pull the numbers out so the meter can be corrected and the
+// user sees the reason instead of a wall of markdown.
+function parseCompactStatus(message) {
+  const text = String(message || '');
+  const match = /Token usage:\s*~?([\d.]+)k[^/]*\/\s*([\d.]+)k\s*\(([\d.]+)%\)/i.exec(text);
+  if (match) {
+    const used = Math.round(Number(match[1]) * 1000);
+    const window = Math.round(Number(match[2]) * 1000);
+    const percent = Number(match[3]);
+    if (Number.isFinite(used) && Number.isFinite(window)) {
+      const summary = /Has summary:\s*(yes|no)/i.exec(text);
+      return {
+        used,
+        window,
+        percent: Number.isFinite(percent) ? percent : 0,
+        hasSummary: summary ? summary[1].toLowerCase() === 'yes' : false,
+      };
+    }
+  }
+  return null;
+}
+
+function compactRefusalReason(message) {
+  const text = String(message || '');
+  if (/nothing to compact|context usage too low/i.test(text)) {
+    return 'контекст ещё слишком мал (сжатие включается с 10%)';
+  }
+  if (/in progress|turn in flight|busy/i.test(text)) {
+    return 'сессия занята ходом, попробуйте после ответа';
+  }
+  const match = /Cannot compact:\s*(.+)$/im.exec(text);
+  return match ? match[1].trim() : '';
+}
+
 function isAnthropicProvider(provider) {
   return /anthropic|claude/i.test(String(provider || ''));
 }
@@ -128,18 +164,30 @@ function isTransientAttachError(message) {
   return /runtime owner|not attached|connection closed|timed out|timeout/i.test(String(message || ''));
 }
 
-function ContextMeter({ usage, contextWindow, provider }) {
+function ContextMeter({ usage, contextWindow, provider, compaction }) {
   const used = usageContextTokens(usage, provider);
   if (!used && !contextWindow) return null;
   const ratio = contextWindow > 0 ? Math.min(used / contextWindow, 1) : 0;
-  const percent = contextWindow > 0 ? Math.round(ratio * 100) : 0;
+  const exactPercent = ratio * 100;
+  const percent = contextWindow > 0 ? Math.round(exactPercent) : 0;
+  // 2.5% is meaningfully different from 3% when the daemon refuses a
+  // compaction below 10%; keep one decimal for small values.
+  const percentText = contextWindow > 0
+    ? exactPercent < 10
+      ? exactPercent.toFixed(1)
+      : String(percent)
+    : '0';
   const level = percent >= 90 ? 'bad' : percent >= 70 ? 'warn' : '';
   const cacheRead = Number(usage?.cache_read_input ?? usage?.cache_read_input_tokens ?? 0) || 0;
   const output = Number(usage?.output ?? usage?.output_tokens ?? 0) || 0;
+  const compacted = Boolean(compaction?.compacted);
+  const compactNote = compacted
+    ? `\nистория сжата: ${compaction.activeMessages ?? '?'} активных из ${compaction.totalMessages ?? '?'} сообщений`
+    : '';
   const title = contextWindow > 0
-    ? `контекст: ${used.toLocaleString()} из ${contextWindow.toLocaleString()} токенов (${percent}%)\n` +
-      `ответ: ${output.toLocaleString()}, из кэша: ${cacheRead.toLocaleString()}`
-    : `контекст: ${used.toLocaleString()} токенов, лимит неизвестен`;
+    ? `контекст: ${used.toLocaleString()} из ${contextWindow.toLocaleString()} токенов (${percentText}%)\n` +
+      `ответ: ${output.toLocaleString()}, из кэша: ${cacheRead.toLocaleString()}${compactNote}`
+    : `контекст: ${used.toLocaleString()} токенов, лимит неизвестен${compactNote}`;
   return (
     <div className={`ctx ${level}`} title={title}>
       <span className="ctx-label">контекст</span>
@@ -147,8 +195,11 @@ function ContextMeter({ usage, contextWindow, provider }) {
         <span className="ctx-fill" style={{ width: `${contextWindow > 0 ? Math.max(percent, used ? 2 : 0) : 100}%` }} />
       </span>
       <span className="ctx-text">
-        {contextWindow > 0 ? `${percent}% · ${formatTokens(used)} / ${formatTokens(contextWindow)}` : formatTokens(used)}
+        {contextWindow > 0
+          ? `${percentText}% · ${formatTokens(used)} / ${formatTokens(contextWindow)}`
+          : formatTokens(used)}
       </span>
+      {compacted ? <span className="ctx-tag">сжато</span> : null}
     </div>
   );
 }
@@ -157,60 +208,47 @@ function isBusyStatus(status) {
   return /^(processing|busy|working|streaming|thinking|running)$/i.test(String(status || ''));
 }
 
-function renderInlineNodes(nodes, prefix) {
-  return nodes.map((node, index) => {
-    if (typeof node === 'string') return node;
-    const key = `${prefix}-${index}`;
-    const children = renderInlineNodes(node.children || [], key);
-    return node.kind === 'strong' ? (
-      <strong key={key}>{children}</strong>
-    ) : (
-      <em key={key}>{children}</em>
-    );
-  });
+const TOOL_LABELS = {
+  bash: 'команда',
+  shell: 'команда',
+  edit: 'правка',
+  write: 'запись',
+  apply_patch: 'патч',
+  patch: 'патч',
+  read: 'чтение',
+  read_file: 'чтение',
+  agentgrep: 'поиск',
+  grep: 'поиск',
+  glob: 'файлы',
+  find_files: 'файлы',
+  todo: 'план',
+  todowrite: 'план',
+  webfetch: 'сеть',
+  web_search: 'поиск в сети',
+};
+
+function toolDisplay(value) {
+  const name = toolLabel(value);
+  if (!name) return '';
+  const human = TOOL_LABELS[name.toLowerCase()];
+  return human ? `${human} · ${name}` : name;
 }
 
-function renderInline(text, prefix = 't') {
-  return renderInlineNodes(parseInline(text), prefix);
+function diffBadge(text) {
+  if (!looksLikeDiff(text)) return null;
+  const totals = diffTotals(diffStats(text));
+  if (!totals.add && !totals.del) return null;
+  return totals;
 }
 
-function RichText({ text }) {
-  const source = String(text ?? '');
-  const nodes = [];
-  let pos = 0;
-  let block = 0;
-  let textBlock = 0;
-  while (pos <= source.length) {
-    const start = source.indexOf('```', pos);
-    if (start < 0) {
-      nodes.push(...renderInline(source.slice(pos), `t${textBlock++}`));
-      break;
-    }
-    const lineEnd = source.indexOf('\n', start + 3);
-    if (lineEnd < 0) {
-      nodes.push(...renderInline(source.slice(pos), `t${textBlock++}`));
-      break;
-    }
-    const close = source.indexOf('```', lineEnd + 1);
-    if (close < 0) {
-      nodes.push(...renderInline(source.slice(pos), `t${textBlock++}`));
-      break;
-    }
-    if (start > pos) nodes.push(...renderInline(source.slice(pos, start), `t${textBlock++}`));
-    const lang = source.slice(start + 3, lineEnd).trim().split(/\s+/)[0] || '';
-    const code = source.slice(lineEnd + 1, close).replace(/\n$/, '');
-    const lines = code ? code.split('\n').length : 0;
-    nodes.push(
-      <details className="code-block" key={`code-${block++}`}>
-        <summary>
-          {lang || 'код'} <span className="code-meta">{lines} стр.</span>
-        </summary>
-        <pre>{code}</pre>
-      </details>,
-    );
-    pos = close + 3;
-  }
-  return <>{nodes}</>;
+function DiffBadge({ totals }) {
+  if (!totals) return null;
+  return (
+    <span className="tool-diff">
+      <b className="diff-add">+{totals.add}</b>
+      <b className="diff-del">−{totals.del}</b>
+    </span>
+  );
 }
 
 function plainPreview(text, max = 90) {
@@ -525,6 +563,7 @@ export default function App() {
   const [modelChecking, setModelChecking] = useState({});
   const [contextWindow, setContextWindow] = useState(0);
   const [contextUsage, setContextUsage] = useState(null);
+  const [contextInfo, setContextInfo] = useState(null);
   const [compacting, setCompacting] = useState(false);
   const [permission, setPermission] = useState(null);
   const [status, setStatus] = useState('');
@@ -546,6 +585,7 @@ export default function App() {
   const pending = useRef(new Map());
   const activeRef = useRef('');
   const providerRef = useRef('');
+  const contextInfoRef = useRef(null);
   const openSeq = useRef(0);
   const modelSeq = useRef(0);
   const creatingRef = useRef(false);
@@ -691,7 +731,22 @@ export default function App() {
       if (!sessionId) return;
       try {
         const r = await call('context', { sessionId });
-        if (sessionId === activeRef.current && r?.contextWindow) setContextWindow(r.contextWindow);
+        if (sessionId !== activeRef.current) return;
+        if (r?.contextWindow) setContextWindow(r.contextWindow);
+        // After a compaction the last assistant row still carries the prompt
+        // size of the pre-compaction turn (~270k). The daemon computes usage
+        // from the summary plus the active tail; trust that number instead.
+        const info = r?.compacted
+          ? {
+              compacted: true,
+              usedTokens: Number(r.usedTokens) || 0,
+              activeMessages: r.activeMessages,
+              totalMessages: r.totalMessages,
+            }
+          : null;
+        contextInfoRef.current = info;
+        setContextInfo(info);
+        if (info?.usedTokens > 0) setContextUsage({ input: info.usedTokens });
       } catch {
         // Busy sessions refuse runtime commands; the next turn will retry.
       }
@@ -708,7 +763,7 @@ export default function App() {
         const messages = Array.isArray(h) ? h : h?.messages || [];
         setHistory(messages);
         const usage = lastHistoryUsage(messages, providerRef.current);
-        if (usage) setContextUsage(usage);
+        if (usage && !contextInfoRef.current?.compacted) setContextUsage(usage);
       } catch {
         // A running turn can refuse history; the next event reloads it.
       }
@@ -718,16 +773,49 @@ export default function App() {
 
   const compactNow = useCallback(async () => {
     if (!activeRef.current || compacting) return;
+    const used = usageContextTokens(contextUsage, modelProvider);
+    const ratio = contextWindow > 0 ? used / contextWindow : 0;
+    // The daemon requires 10% context usage before a manual compaction. Asking
+    // anyway produces an `invalid_request` with a long status block; explain
+    // it locally instead of showing that error.
+    if (used > 0 && contextWindow > 0 && ratio < 0.05) {
+      setNotice(
+        `Сжимать нечего: контекст ${(ratio * 100).toFixed(1)}% ` +
+          `(${formatTokens(used)} из ${formatTokens(contextWindow)}). ` +
+          'Сжатие включается, когда контекст заполнен хотя бы на 10%.',
+      );
+      return;
+    }
     setCompacting(true);
     try {
       await call('compact', { sessionId: activeRef.current });
       setNotice('сжатие контекста запущено…');
     } catch (e) {
-      setNotice(String(e.message || e));
+      const message = String(e?.message || e);
+      const status = parseCompactStatus(message);
+      if (status?.hasSummary) {
+        setContextWindow(status.window || contextWindow);
+        setContextUsage({ input: status.used });
+        const info = {
+          compacted: true,
+          usedTokens: status.used,
+          totalMessages: contextInfoRef.current?.totalMessages,
+        };
+        contextInfoRef.current = info;
+        setContextInfo(info);
+        setNotice(
+          `Сжимать нечего: контекст ${status.percent.toFixed(1)}% ` +
+            `(${formatTokens(status.used)} из ${formatTokens(status.window)}). ` +
+            'Сжатие включается, когда контекст заполнен хотя бы на 10%.',
+        );
+      } else {
+        const reason = compactRefusalReason(message);
+        setNotice(reason ? `Сжимать нечего: ${reason}.` : message);
+      }
     } finally {
       setCompacting(false);
     }
-  }, [call, compacting]);
+  }, [call, compacting, contextUsage, contextWindow, modelProvider]);
 
   const loadSessionData = useCallback(
     async (id, token, { withModels = true } = {}) => {
@@ -740,7 +828,7 @@ export default function App() {
         const messages = Array.isArray(h) ? h : h?.messages || [];
         setHistory(messages);
         const usage = lastHistoryUsage(messages, providerRef.current);
-        if (usage) setContextUsage(usage);
+        if (usage && !contextInfoRef.current?.compacted) setContextUsage(usage);
       } catch {
         // Keep whatever is already on screen; a busy turn may refuse history
         // for a moment and the next event will resync it.
@@ -780,6 +868,8 @@ export default function App() {
         setModelBusy(false);
         setContextWindow(0);
         setContextUsage(null);
+        setContextInfo(null);
+        contextInfoRef.current = null;
       }
       stickRef.current = true;
 
@@ -791,7 +881,7 @@ export default function App() {
           if (messages.length) {
             setHistory(messages);
             const usage = lastHistoryUsage(messages, providerRef.current);
-            if (usage) setContextUsage(usage);
+            if (usage && !contextInfoRef.current?.compacted) setContextUsage(usage);
           }
         } catch {
           /* keep whatever is already on screen */
@@ -862,6 +952,8 @@ export default function App() {
     setMenuOpen(false);
     setContextWindow(0);
     setContextUsage(null);
+    setContextInfo(null);
+    contextInfoRef.current = null;
     storeSavedSession('');
   }, []);
 
@@ -1020,12 +1112,25 @@ export default function App() {
         case 'context_cap_changed':
           setContextWindow(Number(ev.effective_budget || ev.max_context_tokens) || 0);
           break;
-        case 'compaction':
-          if (ev.pre_tokens || ev.post_tokens) {
-            setNotice(`контекст сжат: ${formatTokens(ev.pre_tokens || 0)} → ${formatTokens(ev.post_tokens || 0)}`);
+        case 'compaction': {
+          const post = Number(ev.post_tokens) || 0;
+          if (post > 0) {
+            const info = {
+              compacted: true,
+              usedTokens: post,
+              activeMessages: ev.active_messages,
+              totalMessages: contextInfoRef.current?.totalMessages,
+            };
+            contextInfoRef.current = info;
+            setContextInfo(info);
+            setContextUsage({ input: post });
+          }
+          if (ev.pre_tokens || post) {
+            setNotice(`контекст сжат: ${formatTokens(ev.pre_tokens || 0)} → ${formatTokens(post)}`);
           }
           refreshContext(activeRef.current);
           break;
+        }
         case 'compacted':
           refreshContext(activeRef.current);
           break;
@@ -1368,7 +1473,12 @@ export default function App() {
             onChange={changeModel}
             onCheck={checkModel}
           />
-          <ContextMeter usage={contextUsage} contextWindow={contextWindow} provider={modelProvider} />
+          <ContextMeter
+            usage={contextUsage}
+            contextWindow={contextWindow}
+            provider={modelProvider}
+            compaction={contextInfo}
+          />
           <PromptNav prompts={userPrompts} onJump={jumpToPrompt} />
           <button
             onClick={compactNow}
@@ -1404,31 +1514,43 @@ export default function App() {
             >
               <div className="role">
                 {m.role === 'user' ? 'вы' : m.role === 'assistant' ? 'агент' : 'инструмент'}
-                {m.role === 'tool' && toolLabel(m.tool) ? ` · ${toolLabel(m.tool)}` : ''}
+                {m.role === 'tool' && toolDisplay(m.tool) ? ` · ${toolDisplay(m.tool)}` : ''}
                 {m.timestamp ? <span className="msg-time">{formatTimestamp(m.timestamp)}</span> : null}
               </div>
-              <div className="content">
-                {m.role === 'tool' ? (
-                  <details className="tool-result">
-                    <summary>
-                      вывод инструмента · {String(m.content ?? '').length.toLocaleString()} симв.
-                      {m.tool_duration_ms
-                        ? ` · ${(Number(m.tool_duration_ms) / 1000).toFixed(2)} с`
-                        : ''}
-                    </summary>
-                    <pre>{String(m.content ?? '').slice(0, 2000)}</pre>
-                  </details>
-                ) : (
-                  <RichText text={m.content} />
-                )}
-              </div>
-              {m.reasoning && <details className="thinking"><summary>размышление</summary><pre>{m.reasoning}</pre></details>}
+              {m.reasoning ? (
+                <details className="thinking">
+                  <summary>размышление</summary>
+                  <pre>{m.reasoning}</pre>
+                </details>
+              ) : null}
+              {m.role === 'tool' || m.role === 'user' || String(m.content ?? '').trim() ? (
+                <div className="content">
+                  {m.role === 'tool' ? (
+                    <details className="tool-result">
+                      <summary>
+                        {diffBadge(m.content) ? 'изменения' : 'вывод инструмента'} ·{' '}
+                        {String(m.content ?? '').length.toLocaleString()} симв.
+                        <DiffBadge totals={diffBadge(m.content)} />
+                        {m.tool_duration_ms
+                          ? ` · ${(Number(m.tool_duration_ms) / 1000).toFixed(2)} с`
+                          : ''}
+                      </summary>
+                      <ToolOutput text={m.content} />
+                    </details>
+                  ) : (
+                    <RichText text={m.content} />
+                  )}
+                </div>
+              ) : null}
               {m.tools?.length > 0 && (
                 <div className="tools">
                   {m.tools.map((t, j) => (
                     <details key={j} className={'tool ' + t.status}>
-                      <summary>{t.status === 'running' ? '⋯' : '✓'} {t.name}</summary>
-                      <pre>{String(t.output).slice(0, 2000)}</pre>
+                      <summary>
+                        {t.status === 'running' ? '⋯' : '✓'} {toolDisplay(t.name)}
+                        <DiffBadge totals={diffBadge(t.output)} />
+                      </summary>
+                      <ToolOutput text={t.output} />
                     </details>
                   ))}
                 </div>
@@ -1457,8 +1579,11 @@ export default function App() {
               )}
               {draft.tools.map((t, j) => (
                 <details key={j} className={'tool ' + t.status}>
-                  <summary>{t.status === 'running' ? '⋯' : '✓'} {t.name}</summary>
-                  <pre>{String(t.output).slice(0, 2000)}</pre>
+                  <summary>
+                    {t.status === 'running' ? '⋯' : '✓'} {toolDisplay(t.name)}
+                    <DiffBadge totals={diffBadge(t.output)} />
+                  </summary>
+                  <ToolOutput text={t.output} />
                 </details>
               ))}
               <div className="content">
@@ -1510,6 +1635,11 @@ export default function App() {
           </>
         )}
       </main>
+      {notice ? (
+        <div className="toast" role="status">
+          {notice}
+        </div>
+      ) : null}
     </div>
   );
 }
