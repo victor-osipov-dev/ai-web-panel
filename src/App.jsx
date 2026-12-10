@@ -78,9 +78,11 @@ function isAnthropicProvider(provider) {
 
 function usageContextTokens(usage, provider) {
   if (!usage) return 0;
-  const prompt = Number(usage.prompt_tokens ?? usage.total_input_tokens);
-  if (Number.isFinite(prompt) && prompt > 0) return prompt;
-  const input = Number(usage.input ?? usage.input_tokens ?? 0) || 0;
+  // `input` is the per-call prompt size. `response_stats.input_tokens` is a
+  // turn total across every tool round-trip and must never be used here: a
+  // long agent turn can easily reach millions of tokens while the real
+  // context is still ~150k.
+  const input = Number(usage.input ?? usage.input_tokens ?? usage.prompt_tokens ?? 0) || 0;
   const cacheRead = Number(usage.cache_read_input ?? usage.cache_read_input_tokens ?? 0) || 0;
   const cacheCreate = Number(usage.cache_creation_input ?? usage.cache_creation_input_tokens ?? 0) || 0;
   return isAnthropicProvider(provider) ? input + cacheRead + cacheCreate : input;
@@ -91,12 +93,17 @@ function lastHistoryUsage(messages, provider) {
   for (let i = messages.length - 1; i >= 0; i -= 1) {
     const m = messages[i];
     if (!m || m.role !== 'assistant') continue;
-    const candidates = [m.usage, m.response_stats, m.token_usage].filter(Boolean);
+    // Deliberately skip response_stats: it is cumulative for the whole turn.
+    const candidates = [m.token_usage, m.usage].filter(Boolean);
     for (const usage of candidates) {
       if (usageContextTokens(usage, provider) > 0) return usage;
     }
   }
   return null;
+}
+
+function isTransientAttachError(message) {
+  return /runtime owner|not attached|connection closed|timed out|timeout/i.test(String(message || ''));
 }
 
 function ContextMeter({ usage, contextWindow, provider }) {
@@ -376,9 +383,12 @@ function ModelSelect({ models, value, provider, health, checking, onChange, onCh
   }, [open]);
 
   const q = query.trim().toLowerCase();
-  const filtered = (models || []).filter(
-    (m) => !q || String(m.id || '').toLowerCase().includes(q) || String(m.provider || '').toLowerCase().includes(q),
-  );
+  const filtered = (models || []).filter((m) => {
+    if (!q) return true;
+    return [m.id, m.name, m.canonical, m.provider].some((value) =>
+      String(value || '').toLowerCase().includes(q),
+    );
+  });
   const groups = filtered.reduce((acc, m) => {
     const key = m.provider || 'jcode';
     (acc[key] ||= []).push(m);
@@ -387,6 +397,10 @@ function ModelSelect({ models, value, provider, health, checking, onChange, onCh
   const currentKey = modelKey(provider, value);
   const currentHealth = health?.[currentKey];
   const currentChecking = Boolean(checking?.[currentKey]);
+  const selected = (models || []).find(
+    (m) => m.id === value && (!provider || m.provider === provider),
+  );
+  const selectedLabel = selected?.name || value;
 
   return (
     <div className="model-select" ref={ref}>
@@ -403,7 +417,7 @@ function ModelSelect({ models, value, provider, health, checking, onChange, onCh
         }
       >
         <span className={'dot ' + modelDot(currentHealth, currentChecking)} />
-        <span className="model-value">{value || 'модель…'}</span>
+        <span className="model-value">{selectedLabel || 'модель…'}</span>
         {provider && (
           <span className="model-provider" title={provider}>
             {provider}
@@ -443,7 +457,7 @@ function ModelSelect({ models, value, provider, health, checking, onChange, onCh
                       <button
                         type="button"
                         className="model-pick"
-                        title={h?.error || m.id}
+                        title={[m.id, m.canonical, h?.error].filter(Boolean).join('\n')}
                         onClick={() => {
                           onChange(m.id, provider);
                           setOpen(false);
@@ -451,7 +465,7 @@ function ModelSelect({ models, value, provider, health, checking, onChange, onCh
                         }}
                       >
                         <span className={'dot ' + modelDot(h, busy)} />
-                        <span className="model-name">{m.id}</span>
+                        <span className="model-name">{m.name || m.id}</span>
                         <span className="model-meta">{modelMeta(h, busy)}</span>
                       </button>
                       <button
@@ -518,6 +532,7 @@ export default function App() {
   const taRef = useRef(null);
   const msgRefs = useRef(new Map());
   const flashTimer = useRef(0);
+  const attachTimer = useRef(0);
   const [flashIndex, setFlashIndex] = useState(-1);
 
   const userPrompts = useMemo(() => {
@@ -545,7 +560,10 @@ export default function App() {
     flashTimer.current = setTimeout(() => setFlashIndex(-1), 1600);
   }, []);
 
-  useEffect(() => () => clearTimeout(flashTimer.current), []);
+  useEffect(() => () => {
+    clearTimeout(flashTimer.current);
+    clearTimeout(attachTimer.current);
+  }, []);
 
   useEffect(() => {
     providerRef.current = modelProvider;
@@ -689,30 +707,23 @@ export default function App() {
     }
   }, [call, compacting]);
 
-  const openSession = useCallback(
-    async (id) => {
-      if (!id) return;
-      const token = (openSeq.current += 1);
-      activeRef.current = id;
-      setActiveId(id);
-      setMenuOpen(false);
-      setNotice('');
-      setDraft(emptyDraft());
-      setHistory([]);
-      setPermission(null);
-      setModelBusy(false);
-      setContextWindow(0);
-      setContextUsage(null);
-      stickRef.current = true;
+  const loadSessionData = useCallback(
+    async (id, token, { withModels = true } = {}) => {
+      if (!id || token !== openSeq.current) return;
+      // History first: it is what the user is waiting to see. The model catalog
+      // can be enriched from provider /models afterwards without blocking it.
       try {
-        const info = await call('attach', { sessionId: id });
-        if (token !== openSeq.current) return;
-        setModelBusy(isBusyStatus(info?.status));
-        storeSavedSession(id);
         const h = await call('history', { sessionId: id });
         if (token !== openSeq.current) return;
         const messages = Array.isArray(h) ? h : h?.messages || [];
         setHistory(messages);
+        const usage = lastHistoryUsage(messages, providerRef.current);
+        if (usage) setContextUsage(usage);
+      } catch {
+        // Keep whatever is already on screen; a busy turn may refuse history
+        // for a moment and the next event will resync it.
+      }
+      if (withModels) {
         try {
           const m = await call('models', { sessionId: id });
           if (token !== openSeq.current) return;
@@ -720,27 +731,99 @@ export default function App() {
           setCurrentModel(m?.current || '');
           const provider = m?.provider || '';
           setModelProvider(provider);
-          setContextUsage(lastHistoryUsage(messages, provider));
         } catch {
           // The daemon may be rebuilding its model catalog; keep the previous
           // list instead of showing a transient error on every switch.
         }
-        refreshContext(id);
-      } catch (e) {
-        if (token !== openSeq.current) return;
-        setNotice(String(e.message || e));
-        // The session could not be opened (deleted, daemon down): do not leave
-        // the UI on an empty chat that silently drops every message.
-        activeRef.current = '';
-        setActiveId('');
-        storeSavedSession('');
       }
+      refreshContext(id);
     },
     [call, refreshContext],
   );
 
+  const openSession = useCallback(
+    async (id) => {
+      if (!id) return;
+      const token = (openSeq.current += 1);
+      const switching = id !== activeRef.current;
+      clearTimeout(attachTimer.current);
+      activeRef.current = id;
+      setActiveId(id);
+      setMenuOpen(false);
+      if (switching) {
+        setNotice('');
+        setDraft(emptyDraft());
+        setHistory([]);
+        setPermission(null);
+        setModelBusy(false);
+        setContextWindow(0);
+        setContextUsage(null);
+      }
+      stickRef.current = true;
+
+      const retry = (attempt) => {
+        if (token !== openSeq.current || activeRef.current !== id) return;
+        const delay = attempt < 4 ? 500 * 2 ** attempt : 5000;
+        attachTimer.current = setTimeout(async () => {
+          if (token !== openSeq.current || activeRef.current !== id) return;
+          try {
+            const info = await call('attach', { sessionId: id });
+            if (token !== openSeq.current) return;
+            setModelBusy(isBusyStatus(info?.status));
+            storeSavedSession(id);
+            setNotice('');
+            await loadSessionData(id, token);
+          } catch (e) {
+            if (token !== openSeq.current) return;
+            const message = String(e?.message || e);
+            setNotice(message);
+            if (isTransientAttachError(message) && attempt < 60) retry(attempt + 1);
+          }
+        }, delay);
+      };
+
+      try {
+        const info = await call('attach', { sessionId: id });
+        if (token !== openSeq.current) return;
+        setModelBusy(isBusyStatus(info?.status));
+        storeSavedSession(id);
+        setNotice('');
+        await loadSessionData(id, token);
+      } catch (e) {
+        if (token !== openSeq.current) return;
+        const message = String(e?.message || e);
+        setNotice(message);
+        if (isTransientAttachError(message)) {
+          // The session is busy in another connection. Read the persisted
+          // transcript without attaching, then keep retrying in the
+          // background instead of dropping the user out of the session.
+          try {
+            const h = await call('peek_history', { sessionId: id });
+            if (token !== openSeq.current) return;
+            const messages = Array.isArray(h) ? h : h?.messages || [];
+            if (messages.length) {
+              setHistory(messages);
+              const usage = lastHistoryUsage(messages, providerRef.current);
+              if (usage) setContextUsage(usage);
+            }
+          } catch {
+            /* keep whatever is already on screen */
+          }
+          retry(0);
+        } else {
+          // Deleted session or the daemon is unreachable.
+          activeRef.current = '';
+          setActiveId('');
+          storeSavedSession('');
+        }
+      }
+    },
+    [call, loadSessionData],
+  );
+
   const goHome = useCallback(() => {
     openSeq.current += 1;
+    clearTimeout(attachTimer.current);
     activeRef.current = '';
     setActiveId('');
     setHistory([]);
@@ -856,6 +939,7 @@ export default function App() {
           break;
         }
         case 'message_accepted':
+          stickRef.current = true;
           setModelBusy(true);
           break;
         case 'text_delta':
@@ -1021,6 +1105,8 @@ export default function App() {
     const target = activeId;
     const temp = `tmp-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
     setInput('');
+    stickRef.current = true;
+    setModelBusy(true);
     setHistory((h) => [...h, { role: 'user', content: text, _tmp: temp }]);
     setDraft(emptyDraft());
     try {
@@ -1032,6 +1118,7 @@ export default function App() {
       // text back so nothing is lost.
       setHistory((h) => h.filter((m) => m._tmp !== temp));
       setInput((cur) => cur || text);
+      setModelBusy(false);
       setNotice(String(e.message || e));
     }
   };
@@ -1283,7 +1370,17 @@ export default function App() {
             >
               <div className="role">{m.role === 'user' ? 'вы' : m.role === 'assistant' ? 'агент' : m.role}</div>
               <div className="content">
-                {m.role === 'tool' ? String(m.content ?? '') : <RichText text={m.content} />}
+                {m.role === 'tool' ? (
+                  <details className="tool-result">
+                    <summary>
+                      {m.tool ? `${m.tool}: ` : ''}вывод инструмента ·{' '}
+                      {String(m.content ?? '').length.toLocaleString()} симв.
+                    </summary>
+                    <pre>{String(m.content ?? '').slice(0, 2000)}</pre>
+                  </details>
+                ) : (
+                  <RichText text={m.content} />
+                )}
               </div>
               {m.reasoning && <details className="thinking"><summary>размышление</summary><pre>{m.reasoning}</pre></details>}
               {m.tools?.length > 0 && (
@@ -1291,7 +1388,7 @@ export default function App() {
                   {m.tools.map((t, j) => (
                     <details key={j} className={'tool ' + t.status}>
                       <summary>{t.status === 'running' ? '⋯' : '✓'} {t.name}</summary>
-                      <pre>{String(t.output).slice(0, 4000)}</pre>
+                      <pre>{String(t.output).slice(0, 2000)}</pre>
                     </details>
                   ))}
                 </div>
@@ -1312,11 +1409,16 @@ export default function App() {
                       : 'модель думает…'}
                 </div>
               )}
-              {draft.reasoning && <details className="thinking"><summary>размышление</summary><pre>{draft.reasoning}</pre></details>}
+              {draft.reasoning && (
+                <details className="thinking live" open>
+                  <summary>размышление</summary>
+                  <pre>{draft.reasoning}</pre>
+                </details>
+              )}
               {draft.tools.map((t, j) => (
                 <details key={j} className={'tool ' + t.status}>
                   <summary>{t.status === 'running' ? '⋯' : '✓'} {t.name}</summary>
-                  <pre>{String(t.output).slice(0, 4000)}</pre>
+                  <pre>{String(t.output).slice(0, 2000)}</pre>
                 </details>
               ))}
               <div className="content">

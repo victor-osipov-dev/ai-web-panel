@@ -391,6 +391,101 @@ async function probeModel(model, providerHint, force = false) {
     modelHealthInflight.delete(cacheKey);
   }
 }
+const MODEL_CATALOG_TTL_MS = Number(process.env.MODEL_CATALOG_TTL_MS || 10 * 60_000);
+const MODEL_CATALOG_FAIL_TTL_MS = Number(process.env.MODEL_CATALOG_FAIL_TTL_MS || 60_000);
+const MODEL_CATALOG_TIMEOUT_MS = Number(process.env.MODEL_CATALOG_TIMEOUT_MS || 2000);
+const modelCatalogCache = new Map();
+const modelCatalogInflight = new Map();
+
+function providerCatalogTarget(providerName) {
+  const key = providerKey(providerName);
+  const { providers } = getProviderConfig();
+  const provider = key ? providers[key] : null;
+  return provider ? { key, provider } : null;
+}
+
+async function fetchProviderCatalog(providerName) {
+  const target = providerCatalogTarget(providerName);
+  if (!target) return null;
+  const { key, provider } = target;
+  const now = Date.now();
+  const cached = modelCatalogCache.get(key);
+  if (cached) {
+    const ttl = cached.byId ? MODEL_CATALOG_TTL_MS : MODEL_CATALOG_FAIL_TTL_MS;
+    if (now - cached.at < ttl) return cached.byId;
+  }
+  if (modelCatalogInflight.has(key)) return modelCatalogInflight.get(key);
+
+  const base = String(provider.base_url || '').replace(/\/+$/, '');
+  if (!base) return null;
+  const headers = { ...(provider.headers || {}) };
+  const apiKey = providerApiKey(provider);
+  if (apiKey && !headers.Authorization) headers.Authorization = `Bearer ${apiKey}`;
+
+  const promise = (async () => {
+    try {
+      const res = await requestViaProxy(`${base}/models`, {
+        method: 'GET',
+        headers,
+        timeoutMs: MODEL_CATALOG_TIMEOUT_MS,
+      });
+      if (res.status < 200 || res.status >= 300) {
+        modelCatalogCache.set(key, { at: Date.now(), byId: null });
+        return null;
+      }
+      const parsed = JSON.parse(res.text);
+      const rows = Array.isArray(parsed?.data)
+        ? parsed.data
+        : Array.isArray(parsed?.models)
+          ? parsed.models
+          : [];
+      const byId = new Map();
+      for (const row of rows) {
+        if (!row?.id) continue;
+        byId.set(String(row.id), {
+          name: String(row.name || row.display_name || ''),
+          canonical: String(row.canonical_id || ''),
+        });
+      }
+      modelCatalogCache.set(key, { at: Date.now(), byId });
+      return byId;
+    } catch {
+      modelCatalogCache.set(key, { at: Date.now(), byId: null });
+      return null;
+    } finally {
+      modelCatalogInflight.delete(key);
+    }
+  })();
+  modelCatalogInflight.set(key, promise);
+  return promise;
+}
+
+function withTimeout(promise, ms) {
+  return Promise.race([
+    promise,
+    new Promise((resolve) => setTimeout(() => resolve(null), ms)),
+  ]);
+}
+
+async function enrichModelNames(models) {
+  const providers = [...new Set((models || []).map((m) => m.provider).filter(Boolean))];
+  if (!providers.length) return models;
+  const catalogs = new Map(
+    await Promise.all(
+      providers.map(async (provider) => [
+        provider,
+        await withTimeout(fetchProviderCatalog(provider), MODEL_CATALOG_TIMEOUT_MS + 500),
+      ]),
+    ),
+  );
+  for (const model of models) {
+    const info = catalogs.get(model.provider)?.get(model.id);
+    if (info?.name) model.name = info.name;
+    if (info?.canonical) model.canonical = info.canonical;
+  }
+  return models;
+}
+
 /* ------------------------------------------------------------------ *
  * jcode connections
  *
@@ -467,11 +562,20 @@ function makeConnection(ws) {  const conn = {
 
   conn.attach = (sessionId) => {
     const run = async () => {
-      const c = await conn.getClient();
-      const session = await c.attachSession(sessionId);
-      conn.attached = sessionId;
-      conn.watch(sessionId);
-      return session;
+      for (let attempt = 0; attempt < 3; attempt += 1) {
+        const c = await conn.getClient();
+        try {
+          const session = await c.attachSession(sessionId);
+          conn.attached = sessionId;
+          conn.watch(sessionId);
+          return session;
+        } catch (e) {
+          const message = String(e?.message || e);
+          if (!/runtime owner|connection closed/i.test(message) || attempt === 2) throw e;
+          await new Promise((resolve) => setTimeout(resolve, 300 * (attempt + 1)));
+        }
+      }
+      throw new Error('attach failed');
     };
     // Two concurrent attach_session calls on one connection can interleave
     // and leave the wrong session attached, so serialise them.
@@ -656,8 +760,24 @@ async function handleCommand(conn, msg) {
       }
       case 'history': {
         const sid = requireSessionId(args.sessionId);
-        await conn.ensure(sid);
-        result = await (await conn.getClient()).getHistory(sid);
+        const c = await conn.getClient();
+        try {
+          await conn.ensure(sid);
+          result = await c.getHistory(sid);
+        } catch (e) {
+          const message = String(e?.message || e);
+          // A live turn keeps the runtime owner, so a cold attach can be
+          // refused. The persisted transcript is still readable and lets the
+          // panel keep the chat visible while it retries the attachment.
+          if (!/runtime owner|not attached|connection closed/i.test(message)) throw e;
+          result = await c.peekSession(sid, 5000);
+        }
+        break;
+      }
+      case 'peek_history': {
+        const sid = requireSessionId(args.sessionId);
+        const c = await conn.getClient();
+        result = await c.peekSession(sid, 5000);
         break;
       }
       case 'send': {
@@ -721,7 +841,7 @@ async function handleCommand(conn, msg) {
           const key = `jcode\u0000${id}`;
           if (!byRoute.has(key)) byRoute.set(key, { id, provider: 'jcode' });
         }
-        result = { models: [...byRoute.values()], current, provider: runtime?.provider || '' };
+        result = { models: await enrichModelNames([...byRoute.values()]), current, provider: runtime?.provider || '' };
         break;
       }
       case 'set_model': {

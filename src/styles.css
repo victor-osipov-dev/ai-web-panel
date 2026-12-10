@@ -86,6 +86,8 @@ select { background: #1a1e26; border: 1px solid #363d4c; border-radius: 6px; pad
 .msg { margin-bottom: 16px; padding: 10px 12px; border-radius: 8px; background: #171b22; border: 1px solid #242a34; }
 .msg.user { background: #1b2233; border-color: #2b3a5c; }
 .msg.live { border-style: dashed; }
+.msg.tool { background: #14171d; border-style: dashed; padding: 8px 10px; }
+.msg.tool .role { margin-bottom: 4px; }
 .msg.flash { box-shadow: 0 0 0 2px #6f8cff, 0 0 26px #6f8cff55; }
 .activity { display: flex; align-items: center; gap: 8px; color: #9aa6bd; font-size: 12px; margin-bottom: 8px; }
 .activity-dot {
@@ -109,9 +111,10 @@ select { background: #1a1e26; border: 1px solid #363d4c; border-radius: 6px; pad
   color: #a9b3c6; font-size: 12px;
 }
 .muted { color: #6d7688; }
-.thinking, .tool, .tools { margin-top: 8px; font-size: 12px; }
-.thinking summary, .tool summary { cursor: pointer; color: #9aa6bd; }
-.thinking pre, .tool pre { max-height: 220px; overflow: auto; white-space: pre-wrap; word-break: break-word; background: #10131a; padding: 8px; border-radius: 5px; color: #a9b3c6; }
+.thinking, .tool, .tools, .tool-result { margin-top: 8px; font-size: 12px; }
+.thinking summary, .tool summary, .tool-result summary { cursor: pointer; color: #9aa6bd; }
+.thinking pre, .tool pre, .tool-result pre { max-height: 220px; overflow: auto; white-space: pre-wrap; word-break: break-word; background: #10131a; padding: 8px; border-radius: 5px; color: #a9b3c6; }
+.thinking.live pre { max-height: 160px; }
 .tool.error pre { color: #ff9d90; }
 .usage { margin-top: 8px; font-size: 11px; color: #6f798d; }
 .permission { margin: 12px 0; padding: 12px; border: 1px solid #7a6330; background: #241e12; border-radius: 8px; }
