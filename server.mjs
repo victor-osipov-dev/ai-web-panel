@@ -754,10 +754,12 @@ function normalizeHistoryText(value) {
     .trim();
 }
 
-function buildHistoryIndex(sessionId) {
-  const byContent = new Map();
-  const toolById = new Map();
-  const toolByContent = new Map();
+/**
+ * Merge the periodic snapshot with the append-only journal. The snapshot is
+ * written occasionally; the journal has the newest turn (including an answer
+ * produced a second ago). Messages are de-duplicated by id.
+ */
+function readSessionMessages(sessionId) {
   const messages = [];
   const seen = new Set();
   const add = (message) => {
@@ -768,9 +770,6 @@ function buildHistoryIndex(sessionId) {
     }
     messages.push(message);
   };
-  // The snapshot is periodically written; the journal has the newest turns
-  // (including the answer produced seconds ago). Read both so a fresh reply is
-  // still enriched and its reasoning can be separated from the answer.
   try {
     const file = path.join(SESSIONS_DIR, `${sessionId}.json`);
     const data = JSON.parse(fs.readFileSync(file, 'utf8'));
@@ -792,6 +791,14 @@ function buildHistoryIndex(sessionId) {
   } catch {
     /* no journal for old sessions */
   }
+  return messages;
+}
+
+function buildHistoryIndex(sessionId) {
+  const byContent = new Map();
+  const toolById = new Map();
+  const toolByContent = new Map();
+  const messages = readSessionMessages(sessionId);
   const push = (map, key, value) => {
     const list = map.get(key);
     if (list) list.push(value);
@@ -889,9 +896,7 @@ function enrichHistory(messages, sessionId) {
 
 function compactionSnapshot(sessionId, contextWindow) {
   try {
-    const file = path.join(SESSIONS_DIR, `${sessionId}.json`);
-    const data = JSON.parse(fs.readFileSync(file, 'utf8'));
-    const messages = Array.isArray(data.messages) ? data.messages : [];
+    const messages = readSessionMessages(sessionId);
     let compaction = null;
     try {
       const journal = fs.readFileSync(path.join(SESSIONS_DIR, `${sessionId}.journal.jsonl`), 'utf8');
