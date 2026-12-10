@@ -1300,7 +1300,10 @@ export default function App() {
   };
 
   const onFilesPicked = (event) => {
-    const files = event.target.files;
+    // Snapshot the FileList before clearing the input: in Chrome the live
+    // FileList is emptied together with the input value, which made every
+    // file-picker selection silently do nothing.
+    const files = Array.from(event.target.files || []);
     event.target.value = '';
     void uploadFiles(files);
   };
