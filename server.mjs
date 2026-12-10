@@ -894,25 +894,42 @@ function enrichHistory(messages, sessionId) {
  * (summary_bytes + active_message_bytes) / 4 + system overhead.
  * ------------------------------------------------------------------ */
 
+function readSessionCompaction(sessionId) {
+  let compaction = null;
+  // A merged/saved session keeps the summary in the snapshot itself; while the
+  // session is live, the journal carries the newest state.
+  try {
+    const data = JSON.parse(
+      fs.readFileSync(path.join(SESSIONS_DIR, `${sessionId}.json`), 'utf8'),
+    );
+    if (data?.compaction && Number.isFinite(Number(data.compaction.compacted_count))) {
+      compaction = data.compaction;
+    }
+  } catch {
+    /* a live session may not have a snapshot yet */
+  }
+  try {
+    const journal = fs.readFileSync(path.join(SESSIONS_DIR, `${sessionId}.journal.jsonl`), 'utf8');
+    for (const line of journal.split('\n')) {
+      if (!line.includes('"compaction"')) continue;
+      try {
+        const entry = JSON.parse(line);
+        const value = entry?.meta?.compaction;
+        if (value && Number.isFinite(Number(value.compacted_count))) compaction = value;
+      } catch {
+        /* a torn journal line is not fatal */
+      }
+    }
+  } catch {
+    /* no journal for saved sessions */
+  }
+  return compaction;
+}
+
 function compactionSnapshot(sessionId, contextWindow) {
   try {
     const messages = readSessionMessages(sessionId);
-    let compaction = null;
-    try {
-      const journal = fs.readFileSync(path.join(SESSIONS_DIR, `${sessionId}.journal.jsonl`), 'utf8');
-      for (const line of journal.split('\n')) {
-        if (!line.includes('"compaction"')) continue;
-        try {
-          const entry = JSON.parse(line);
-          const value = entry?.meta?.compaction;
-          if (value && Number.isFinite(Number(value.compacted_count))) compaction = value;
-        } catch {
-          /* a torn journal line is not fatal */
-        }
-      }
-    } catch {
-      return null;
-    }
+    const compaction = readSessionCompaction(sessionId);
     if (!compaction) return null;
     const compacted = Math.max(
       0,
