@@ -6,6 +6,7 @@ const shape = (nodes) =>
   nodes.map((n) => {
     if (typeof n === 'string') return n;
     if (n.kind === 'code') return { code: n.text };
+    if (n.kind === 'image') return { image: n.src, alt: n.alt };
     if (n.kind === 'link') return { link: n.href, children: shape(n.children) };
     return { [n.kind]: shape(n.children) };
   });
@@ -96,8 +97,22 @@ test('only safe links are rendered', () => {
   assert.deepEqual(s('[docs](https://example.test/a)'), [
     { link: 'https://example.test/a', children: ['docs'] },
   ]);
+  assert.deepEqual(s('[file](/attachments/abc/file.txt)'), [
+    { link: '/attachments/abc/file.txt', children: ['file'] },
+  ]);
   assert.deepEqual(s('[bad](javascript:alert(1))'), ['[bad](javascript:alert(1))']);
+  assert.deepEqual(s('[bad](//evil.test/x)'), ['[bad](//evil.test/x)']);
   assert.deepEqual(s('plain [not a link] text'), ['plain [not a link] text']);
+});
+
+test('attached images become image nodes', () => {
+  assert.deepEqual(s('![shot.png](/attachments/abc/shot.png)'), [
+    { image: '/attachments/abc/shot.png', alt: 'shot.png' },
+  ]);
+  assert.deepEqual(s('![x](https://example.test/x.png)'), [
+    { image: 'https://example.test/x.png', alt: 'x' },
+  ]);
+  assert.deepEqual(s('![x](javascript:alert(1))'), ['![x](javascript:alert(1))']);
 });
 
 test('block: paragraphs and headings', () => {
@@ -143,6 +158,12 @@ test('block: fenced code keeps language and body', () => {
 test('block: an unclosed fence becomes a growing code block', () => {
   assert.deepEqual(parseBlocks('```diff\n+added\n-removed'), [
     { kind: 'code', lang: 'diff', code: '+added\n-removed' },
+  ]);
+});
+
+test('block: a four-backtick fence protects inner triple backticks', () => {
+  assert.deepEqual(parseBlocks('````\n```js\nconst a = 1;\n```\n````'), [
+    { kind: 'code', lang: '', code: '```js\nconst a = 1;\n```' },
   ]);
 });
 

@@ -21,6 +21,13 @@ function renderInlineNodes(nodes, prefix) {
         </code>
       );
     }
+    if (node.kind === 'image') {
+      return (
+        <a className="md-image-link" href={node.src} target="_blank" rel="noreferrer" key={key}>
+          <img className="md-image" src={node.src} alt={node.alt} loading="lazy" />
+        </a>
+      );
+    }
     if (node.kind === 'link') {
       return (
         <a className="md-link" href={node.href} target="_blank" rel="noreferrer" key={key}>

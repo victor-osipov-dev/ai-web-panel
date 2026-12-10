@@ -7,6 +7,14 @@ import { fileURLToPath } from 'node:url';
 import { WebSocketServer } from 'ws';
 import { JcodeClient } from '@1jehuang/jcode-sdk';
 import { estimateCompactedTokens, messageBytes } from './src/context.js';
+import {
+  attachmentInfoText,
+  formatBytes,
+  imageAlt,
+  isImageType,
+  isTextLike,
+  safeAttachmentName,
+} from './src/attachments.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DIST = path.join(__dirname, 'dist');
@@ -21,6 +29,13 @@ const PROVIDER_ENV_DIR = process.env.JCODE_PROVIDER_ENV_DIR || '/root/.jcode/con
 const UPSTREAM_PROXY = process.env.PANEL_UPSTREAM_PROXY || 'http://127.0.0.1:8118';
 const MODEL_CHECK_TIMEOUT_MS = Number(process.env.MODEL_CHECK_TIMEOUT_MS || 20000);
 const MODEL_HEALTH_TTL_MS = Number(process.env.MODEL_HEALTH_TTL_MS || 30000);
+const ATTACHMENTS_DIR =
+  process.env.JCODE_WEB_ATTACHMENTS_DIR || '/root/.jcode/web-attachments';
+const MAX_UPLOAD_BYTES = Number(process.env.JCODE_WEB_MAX_UPLOAD_BYTES || 25 * 1024 * 1024);
+const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
+const MAX_TOTAL_IMAGE_BYTES = 20 * 1024 * 1024;
+const MAX_ATTACHMENTS = 10;
+const ATTACHMENT_PREVIEW_CHARS = 1500;
 
 function readVpnPort() {
   try {
@@ -951,6 +966,233 @@ function compactionSnapshot(sessionId, contextWindow) {
   }
 }
 
+function attachmentUrl(id, name) {
+  return `/attachments/${id}/${encodeURIComponent(name)}`;
+}
+
+function guessMediaType(name) {
+  const ext = path.extname(String(name || '')).toLowerCase();
+  return (
+    {
+      '.png': 'image/png',
+      '.jpg': 'image/jpeg',
+      '.jpeg': 'image/jpeg',
+      '.webp': 'image/webp',
+      '.gif': 'image/gif',
+      '.pdf': 'application/pdf',
+      '.txt': 'text/plain',
+      '.log': 'text/plain',
+      '.json': 'application/json',
+      '.md': 'text/markdown',
+      '.csv': 'text/csv',
+    }[ext] || 'application/octet-stream'
+  );
+}
+
+function resolveAttachments(value) {
+  const list = Array.isArray(value) ? value.slice(0, MAX_ATTACHMENTS) : [];
+  const out = [];
+  for (const item of list) {
+    const id = String(item?.id || '');
+    if (!/^[0-9a-f-]{36}$/i.test(id)) continue;
+    try {
+      const meta = JSON.parse(
+        fs.readFileSync(path.join(ATTACHMENTS_DIR, `${id}.json`), 'utf8'),
+      );
+      const file = path.join(ATTACHMENTS_DIR, `${id}-${meta.safeName}`);
+      if (!fs.existsSync(file)) continue;
+      out.push({
+        id,
+        name: meta.name,
+        safeName: meta.safeName,
+        type: meta.type || guessMediaType(meta.name),
+        size: Number(meta.size) || fs.statSync(file).size,
+        file,
+        url: attachmentUrl(id, meta.name),
+      });
+    } catch {
+      /* unknown or deleted attachment */
+    }
+  }
+  return out;
+}
+
+function readTextPreview(file, type, name) {
+  if (!isTextLike(type, name)) return null;
+  try {
+    const fd = fs.openSync(file, 'r');
+    const buffer = Buffer.alloc(ATTACHMENT_PREVIEW_CHARS * 4);
+    const read = fs.readSync(fd, buffer, 0, buffer.length, 0);
+    fs.closeSync(fd);
+    let text = buffer.subarray(0, read).toString('utf8').replace(/\u0000/g, '');
+    let truncated = read >= buffer.length;
+    if (text.length > ATTACHMENT_PREVIEW_CHARS) {
+      text = text.slice(0, ATTACHMENT_PREVIEW_CHARS);
+      truncated = true;
+    }
+    return text ? { text, truncated } : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Build the message the model sees. Images become real multimodal attachments
+ * and markdown thumbnails; other files become a clickable link, an absolute
+ * path for the agent's tools, and a short text preview when possible.
+ */
+async function buildOutgoingMessage(content, attachments) {
+  const parts = [];
+  if (String(content || '').trim()) parts.push(String(content).trim());
+  const images = [];
+  let imageBytes = 0;
+  for (const attachment of attachments) {
+    const image = isImageType(attachment.type);
+    if (
+      image &&
+      attachment.size <= MAX_IMAGE_BYTES &&
+      imageBytes + attachment.size <= MAX_TOTAL_IMAGE_BYTES
+    ) {
+      const data = await fs.promises.readFile(attachment.file);
+      images.push([attachment.type, data.toString('base64')]);
+      imageBytes += attachment.size;
+      parts.push(`![${imageAlt(attachment.name)}](${attachment.url})`);
+      continue;
+    }
+    let block = attachmentInfoText(attachment);
+    if (image) {
+      block += '\n\n(изображение слишком большое для прямой передачи — откройте по ссылке)';
+    } else {
+      const preview = readTextPreview(attachment.file, attachment.type, attachment.name);
+      if (preview) {
+        // Four backticks keep a preview that itself contains ``` intact.
+        block += `\n\n\`\`\`\`\n${preview.text}${preview.truncated ? '\n…' : ''}\n\`\`\`\``;
+      }
+    }
+    parts.push(block);
+  }
+  return { text: parts.join('\n\n'), images };
+}
+
+async function handleUpload(req, res) {
+  let name = 'file';
+  try {
+    name = safeAttachmentName(decodeURIComponent(String(req.headers['x-filename'] || 'file')));
+  } catch {
+    name = safeAttachmentName(String(req.headers['x-filename'] || 'file'));
+  }
+  let type = String(req.headers['content-type'] || '').split(';')[0].trim();
+  if (!type || type === 'application/octet-stream') type = guessMediaType(name);
+  const declared = Number(req.headers['content-length'] || 0);
+  if (declared > MAX_UPLOAD_BYTES) {
+    res.writeHead(413, { 'Content-Type': 'application/json; charset=utf-8' });
+    res.end(JSON.stringify({ error: `файл больше ${formatBytes(MAX_UPLOAD_BYTES)}` }));
+    return;
+  }
+  fs.mkdirSync(ATTACHMENTS_DIR, { recursive: true });
+  const id = randomUUID();
+  const file = path.join(ATTACHMENTS_DIR, `${id}-${name}`);
+  const temporary = `${file}.part`;
+  let size = 0;
+  let failure = null;
+  const out = fs.createWriteStream(temporary);
+  await new Promise((resolve) => {
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      resolve();
+    };
+    req.on('data', (chunk) => {
+      size += chunk.length;
+      if (size > MAX_UPLOAD_BYTES) {
+        failure = failure || { status: 413, message: `файл больше ${formatBytes(MAX_UPLOAD_BYTES)}` };
+        req.destroy();
+        out.destroy();
+        finish();
+      }
+    });
+    req.on('aborted', () => {
+      failure = failure || { status: 400, message: 'загрузка прервана' };
+      out.destroy();
+      finish();
+    });
+    req.on('error', (e) => {
+      failure = failure || { status: 400, message: e.message };
+      out.destroy();
+      finish();
+    });
+    out.on('error', (e) => {
+      failure = failure || { status: 500, message: e.message };
+      finish();
+    });
+    out.on('finish', finish);
+    req.pipe(out);
+  });
+  if (failure) {
+    fs.rmSync(temporary, { force: true });
+    res.writeHead(failure.status, { 'Content-Type': 'application/json; charset=utf-8' });
+    res.end(JSON.stringify({ error: failure.message }));
+    return;
+  }
+  fs.renameSync(temporary, file);
+  const meta = {
+    id,
+    name,
+    safeName: name,
+    type,
+    size,
+    createdAt: new Date().toISOString(),
+  };
+  fs.writeFileSync(path.join(ATTACHMENTS_DIR, `${id}.json`), JSON.stringify(meta));
+  res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+  res.end(
+    JSON.stringify({
+      ...meta,
+      sizeLabel: formatBytes(size),
+      url: attachmentUrl(id, name),
+    }),
+  );
+}
+
+function serveAttachment(req, res, urlPath) {
+  const match = /^\/attachments\/([0-9a-f-]{36})(?:\/|$)/i.exec(urlPath);
+  if (!match) {
+    res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' }).end('not found');
+    return;
+  }
+  let meta;
+  try {
+    meta = JSON.parse(
+      fs.readFileSync(path.join(ATTACHMENTS_DIR, `${match[1]}.json`), 'utf8'),
+    );
+  } catch {
+    res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' }).end('not found');
+    return;
+  }
+  const file = path.join(ATTACHMENTS_DIR, `${match[1]}-${meta.safeName}`);
+  if (!fs.existsSync(file)) {
+    res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' }).end('not found');
+    return;
+  }
+  const type = meta.type || 'application/octet-stream';
+  const inline = isImageType(type) || type === 'application/pdf';
+  const headers = {
+    'Content-Type': type,
+    'Content-Length': String(fs.statSync(file).size),
+    'Content-Disposition': `${inline ? 'inline' : 'attachment'}; filename*=UTF-8''${encodeURIComponent(meta.name)}`,
+    'X-Content-Type-Options': 'nosniff',
+    'Content-Security-Policy': "default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'",
+    'Cache-Control': 'private, max-age=86400',
+  };
+  res.writeHead(200, headers);
+  if (req.method === 'HEAD') {
+    res.end();
+    return;
+  }
+  fs.createReadStream(file).pipe(res);
+}
+
 async function handleCommand(conn, msg) {
   const { id, cmd, args = {} } = msg;
   try {
@@ -1063,18 +1305,22 @@ async function handleCommand(conn, msg) {
       case 'send': {
         const sid = requireSessionId(args.sessionId);
         const content = String(args.content ?? '');
-        if (!content.trim()) throw new Error('empty message');
-        if (content.length > MAX_MESSAGE_CHARS) throw new Error('message too large');
+        const attachments = resolveAttachments(args.attachments);
+        if (!content.trim() && !attachments.length) throw new Error('empty message');
+        const outgoing = await buildOutgoingMessage(content, attachments);
+        if (!outgoing.text.trim()) throw new Error('empty message');
+        if (outgoing.text.length > MAX_MESSAGE_CHARS) throw new Error('message too large');
         // Anchor first: the tab may close the moment the turn starts.
         await anchorSession(sid);
         await conn.ensure(sid);
         // Wait for the daemon to accept the message before answering the tab:
         // with waitForAccept:false a tab that closes right after send could
         // lose the request before the daemon reads it.
-        result = await (await conn.getClient()).sendMessage(sid, content, {
+        await (await conn.getClient()).sendMessage(sid, outgoing.text, outgoing.images, {
           waitForAccept: true,
-          acceptTimeoutMs: 15000,
+          acceptTimeoutMs: 30000,
         });
+        result = { content: outgoing.text, images: outgoing.images.length };
         break;
       }
       case 'cancel': {
@@ -1270,15 +1516,28 @@ const MIME = {
 const DIST_ROOT = path.resolve(DIST);
 
 function serveStatic(req, res) {
-  if (req.method !== 'GET' && req.method !== 'HEAD') {
-    res.writeHead(405, { Allow: 'GET, HEAD' }).end();
-    return;
-  }
   let urlPath;
   try {
     urlPath = decodeURIComponent((req.url || '/').split('?')[0]);
   } catch {
     res.writeHead(400).end();
+    return;
+  }
+  if (req.method === 'POST' && urlPath === '/upload') {
+    void handleUpload(req, res).catch((e) => {
+      if (!res.headersSent) {
+        res.writeHead(500, { 'Content-Type': 'application/json; charset=utf-8' });
+      }
+      res.end(JSON.stringify({ error: e?.message || String(e) }));
+    });
+    return;
+  }
+  if (urlPath.startsWith('/attachments/')) {
+    serveAttachment(req, res, urlPath);
+    return;
+  }
+  if (req.method !== 'GET' && req.method !== 'HEAD') {
+    res.writeHead(405, { Allow: 'GET, HEAD, POST' }).end();
     return;
   }
   if (urlPath === '/healthz') {

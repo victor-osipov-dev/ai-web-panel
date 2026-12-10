@@ -130,6 +130,22 @@ function compactRefusalReason(message) {
   return match ? match[1].trim() : '';
 }
 
+const MAX_UPLOAD_BYTES = 25 * 1024 * 1024;
+
+function isImageAttachment(attachment) {
+  return /^image\/(png|jpeg|webp|gif)$/i.test(String(attachment?.type || ''));
+}
+
+function attachmentIcon(attachment) {
+  const type = String(attachment?.type || '').toLowerCase();
+  const name = String(attachment?.name || '').toLowerCase();
+  if (type === 'application/pdf') return '📕';
+  if (/zip|tar|gzip|x-7z|rar/.test(type) || /\.(zip|tar|gz|7z|rar)$/.test(name)) return '📦';
+  if (/sheet|csv|excel/.test(type) || /\.(csv|xlsx?|ods)$/.test(name)) return '📊';
+  if (/image/.test(type)) return '🖼';
+  return '📄';
+}
+
 function isAnthropicProvider(provider) {
   return /anthropic|claude/i.test(String(provider || ''));
 }
@@ -579,6 +595,9 @@ export default function App() {
   const [menuOpen, setMenuOpen] = useState(false);
   const [editingId, setEditingId] = useState('');
   const [editTitle, setEditTitle] = useState('');
+  const [attachments, setAttachments] = useState([]);
+  const [uploading, setUploading] = useState(0);
+  const [dragging, setDragging] = useState(false);
 
   const wsRef = useRef(null);
   const seq = useRef(0);
@@ -592,6 +611,7 @@ export default function App() {
   const chatRef = useRef(null);
   const stickRef = useRef(true);
   const taRef = useRef(null);
+  const fileInputRef = useRef(null);
   const msgRefs = useRef(new Map());
   const flashTimer = useRef(0);
   const attachTimer = useRef(0);
@@ -1238,25 +1258,135 @@ export default function App() {
     el.style.overflowY = el.scrollHeight > max ? 'auto' : 'hidden';
   }, [input]);
 
+  const uploadFiles = useCallback(
+    async (fileList) => {
+      const files = Array.from(fileList || []);
+      if (!files.length) return;
+      const room = Math.max(0, 10 - attachments.length);
+      if (!room) {
+        setNotice('Можно прикрепить не больше 10 файлов к одному сообщению.');
+        return;
+      }
+      for (const file of files.slice(0, room)) {
+        if (file.size > MAX_UPLOAD_BYTES) {
+          setNotice(`Файл «${file.name}» больше ${Math.round(MAX_UPLOAD_BYTES / 1024 / 1024)} МБ.`);
+          continue;
+        }
+        setUploading((n) => n + 1);
+        try {
+          const response = await fetch('/upload', {
+            method: 'POST',
+            headers: {
+              'x-filename': encodeURIComponent(file.name || 'file'),
+              'content-type': file.type || 'application/octet-stream',
+            },
+            body: file,
+          });
+          const data = await response.json().catch(() => ({}));
+          if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
+          setAttachments((list) => [...list, data]);
+        } catch (e) {
+          setNotice(`Не удалось прикрепить «${file.name}»: ${e.message || e}`);
+        } finally {
+          setUploading((n) => n - 1);
+        }
+      }
+    },
+    [attachments.length],
+  );
+
+  const removeAttachment = (id) => {
+    setAttachments((list) => list.filter((item) => item.id !== id));
+  };
+
+  const onFilesPicked = (event) => {
+    const files = event.target.files;
+    event.target.value = '';
+    void uploadFiles(files);
+  };
+
+  const onComposerPaste = (event) => {
+    const files = event.clipboardData?.files;
+    if (files?.length) {
+      event.preventDefault();
+      void uploadFiles(files);
+    }
+  };
+
+  const onDragOver = (event) => {
+    if (!event.dataTransfer?.types?.includes('Files')) return;
+    event.preventDefault();
+    setDragging(true);
+  };
+
+  const onDragLeave = (event) => {
+    if (!event.currentTarget.contains(event.relatedTarget)) setDragging(false);
+  };
+
+  const onDrop = (event) => {
+    event.preventDefault();
+    setDragging(false);
+    void uploadFiles(event.dataTransfer?.files);
+  };
+
   const send = async () => {
     const text = input.trim();
-    if (!text || !activeId) return;
+    const pendingAttachments = attachments;
+    if (uploading > 0) {
+      setNotice('Файлы ещё загружаются, подождите пару секунд.');
+      return;
+    }
+    if ((!text && !pendingAttachments.length) || !activeId) return;
     const target = activeId;
     const temp = `tmp-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    const preview = [
+      text,
+      ...pendingAttachments.map((item) =>
+        isImageAttachment(item)
+          ? `![${String(item.name).replace(/[[\]]/g, '')}](${item.url})`
+          : `📎 ${item.name}\n[открыть](${item.url})`,
+      ),
+    ]
+      .filter(Boolean)
+      .join('\n\n');
     setInput('');
+    setAttachments([]);
     stickRef.current = true;
     setModelBusy(true);
-    setHistory((h) => [...h, { role: 'user', content: text, _tmp: temp, timestamp: new Date().toISOString() }]);
+    setHistory((h) => [
+      ...h,
+      {
+        role: 'user',
+        content: preview,
+        attachments: pendingAttachments,
+        _tmp: temp,
+        timestamp: new Date().toISOString(),
+      },
+    ]);
     setDraft(emptyDraft());
     try {
-      // 60 s: the bridge may have to re-attach a session after a daemon
-      // restart before the message is accepted.
-      await call('send', { sessionId: target, content: text }, 60000);
+      // 120 s: large images are base64-encoded, and the bridge may have to
+      // re-attach a session after a daemon restart before accepting it.
+      const result = await call(
+        'send',
+        {
+          sessionId: target,
+          content: text,
+          attachments: pendingAttachments.map((item) => ({ id: item.id })),
+        },
+        120000,
+      );
+      if (result?.content) {
+        setHistory((h) =>
+          h.map((m) => (m._tmp === temp ? { ...m, content: result.content } : m)),
+        );
+      }
     } catch (e) {
       // The optimistic message never reached the daemon; drop it and give the
-      // text back so nothing is lost.
+      // text and files back so nothing is lost.
       setHistory((h) => h.filter((m) => m._tmp !== temp));
       setInput((cur) => cur || text);
+      setAttachments(pendingAttachments);
       setModelBusy(false);
       setNotice(String(e.message || e));
     }
@@ -1615,22 +1745,81 @@ export default function App() {
 
         </div>
 
-        <div className="composer">
-          <textarea
-            ref={taRef}
-            value={input}
-            placeholder={activeId ? 'сообщение…' : 'сначала выберите сессию'}
-            onChange={(e) => setInput(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter' && !e.shiftKey) {
-                e.preventDefault();
-                send();
-              }
-            }}
+        <div
+          className={`composer${dragging ? ' dragging' : ''}`}
+          onDragOver={onDragOver}
+          onDragLeave={onDragLeave}
+          onDrop={onDrop}
+        >
+          {attachments.length > 0 || uploading > 0 ? (
+            <div className="attach-list">
+              {attachments.map((item) => (
+                <div className="attach-chip" key={item.id}>
+                  {isImageAttachment(item) ? (
+                    <img className="attach-thumb" src={item.url} alt={item.name} />
+                  ) : (
+                    <span className="attach-icon">{attachmentIcon(item)}</span>
+                  )}
+                  <span className="attach-meta">
+                    <span className="attach-name" title={item.name}>
+                      {item.name}
+                    </span>
+                    <span className="attach-size">
+                      {item.sizeLabel || item.type || 'файл'}
+                    </span>
+                  </span>
+                  <button
+                    type="button"
+                    className="attach-remove"
+                    title="убрать"
+                    onClick={() => removeAttachment(item.id)}
+                  >
+                    ×
+                  </button>
+                </div>
+              ))}
+              {uploading > 0 ? (
+                <span className="attach-uploading">загрузка… {uploading}</span>
+              ) : null}
+            </div>
+          ) : null}
+          <input
+            ref={fileInputRef}
+            className="file-input"
+            type="file"
+            multiple
+            onChange={onFilesPicked}
           />
-          <button className="send" onClick={send} disabled={!activeId || !input.trim()}>
-            отправить
-          </button>
+          <div className="composer-row">
+            <button
+              type="button"
+              className="attach"
+              title="прикрепить изображение или файл"
+              onClick={() => fileInputRef.current?.click()}
+            >
+              📎
+            </button>
+            <textarea
+              ref={taRef}
+              value={input}
+              placeholder={activeId ? 'сообщение…' : 'сначала выберите сессию'}
+              onChange={(e) => setInput(e.target.value)}
+              onPaste={onComposerPaste}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && !e.shiftKey) {
+                  e.preventDefault();
+                  send();
+                }
+              }}
+            />
+            <button
+              className="send"
+              onClick={send}
+              disabled={!activeId || uploading > 0 || (!input.trim() && !attachments.length)}
+            >
+              отправить
+            </button>
+          </div>
         </div>
           </>
         )}

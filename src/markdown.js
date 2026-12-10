@@ -11,7 +11,11 @@
 const ESCAPABLE = new Set(['*', '\\', '`', '_']);
 
 function isSafeHref(href) {
-  return /^(https?:\/\/|mailto:)/i.test(href);
+  return /^(https?:\/\/|mailto:|\/(?!\/)|#)/i.test(href);
+}
+
+function isSafeImageSrc(src) {
+  return /^(https?:\/\/|\/attachments\/)/i.test(src);
 }
 
 /**
@@ -76,6 +80,24 @@ export function parseInline(text) {
         pushNode({ kind: 'code', text: source.slice(i + 1, close) });
         i = close;
         continue;
+      }
+      buf += ch;
+      continue;
+    }
+    // ![alt](/attachments/id/name): inline preview for uploaded images.
+    if (ch === '!' && source[i + 1] === '[') {
+      const lineEnd = source.indexOf('\n', i + 2);
+      const limit = lineEnd < 0 ? source.length : lineEnd;
+      const mid = source.indexOf('](', i + 2);
+      const close = mid > i && mid < limit ? source.indexOf(')', mid + 2) : -1;
+      if (close > mid && close < limit) {
+        const alt = source.slice(i + 2, mid);
+        const src = source.slice(mid + 2, close).trim();
+        if (alt.trim() && isSafeImageSrc(src)) {
+          pushNode({ kind: 'image', src, alt });
+          i = close;
+          continue;
+        }
       }
       buf += ch;
       continue;
