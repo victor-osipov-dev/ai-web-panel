@@ -433,7 +433,7 @@ function ModelSelect({ models, value, provider, health, checking, onChange, onCh
           <div className="model-list">
             {Object.entries(groups).map(([provider, items]) => (
               <div className="model-group" key={provider}>
-                <div className="model-group-title">{provider}</div>
+                <div className="model-group-title">{provider} · {items.length}</div>
                 {items.map((m) => {
                   const k = modelKey(provider, m.id);
                   const h = health?.[k];

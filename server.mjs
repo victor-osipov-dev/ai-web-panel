@@ -703,15 +703,25 @@ async function handleCommand(conn, msg) {
         }
         if (!listed && !runtime) throw listedError || new Error('model catalog unavailable');
         const current = listed?.current || runtime?.model || '';
-        const byId = new Map();
+        // Key routes by provider+model, not model alone. The same id is often
+        // offered by several providers (deepseek-v4.1-flash exists on both
+        // opencode-free and OpenCode Go); keying by id drops every provider
+        // after the first and makes models look missing from OpenCode Go.
+        const byRoute = new Map();
+        const routedModels = new Set();
         for (const rt of runtime?.routes || []) {
           if (!rt?.model || rt.available === false) continue;
-          if (!byId.has(rt.model)) byId.set(rt.model, { id: rt.model, provider: rt.provider || 'jcode' });
+          const provider = rt.provider || 'jcode';
+          routedModels.add(rt.model);
+          const key = `${provider}\u0000${rt.model}`;
+          if (!byRoute.has(key)) byRoute.set(key, { id: rt.model, provider });
         }
         for (const id of listed?.models || []) {
-          if (!byId.has(id)) byId.set(id, { id, provider: 'jcode' });
+          if (routedModels.has(id)) continue;
+          const key = `jcode\u0000${id}`;
+          if (!byRoute.has(key)) byRoute.set(key, { id, provider: 'jcode' });
         }
-        result = { models: [...byId.values()], current, provider: runtime?.provider || '' };
+        result = { models: [...byRoute.values()], current, provider: runtime?.provider || '' };
         break;
       }
       case 'set_model': {
