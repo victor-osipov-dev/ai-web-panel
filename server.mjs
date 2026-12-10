@@ -529,6 +529,41 @@ async function keepDaemonWarm() {
 void keepDaemonWarm();
 setInterval(keepDaemonWarm, 60_000).unref?.();
 
+// A browser tab is not a reliable owner: a sleeping phone, a reload or a
+// network blip closes its WebSocket, and jcode then treats the owner as gone
+// and cancels the running turn (the session is marked "crashed"). Keep a
+// server-side connection attached to the session the user is working on, so
+// the turn survives a tab disconnect and only the view is lost for a moment.
+let anchor = { client: null, session: '' };
+let anchorLock = Promise.resolve();
+
+function anchorSession(sessionId) {
+  const run = async () => {
+    if (!anchor.client || anchor.client.closed) {
+      anchor = { client: await connectJcode(), session: '' };
+    }
+    if (!sessionId || anchor.session === sessionId) return;
+    await anchor.client.attachSession(sessionId);
+    anchor.session = sessionId;
+  };
+  const p = anchorLock.then(run, run);
+  anchorLock = p.then(
+    () => {},
+    () => {},
+  );
+  return p.catch((err) => console.error(`anchor attach failed: ${err?.message || err}`));
+}
+
+async function releaseAnchor(sessionId) {
+  if (anchor.session !== sessionId) return;
+  anchor.session = '';
+  try {
+    await anchor.client?.detachSession(sessionId);
+  } catch {
+    /* the session or the client may already be gone */
+  }
+}
+
 function makeConnection(ws) {  const conn = {
     ws,
     client: null,
@@ -678,6 +713,128 @@ async function listSessionsOf(conn) {
   return c.listSessions({ includeArchived: false });
 }
 
+/* ------------------------------------------------------------------ *
+ * History enrichment
+ *
+ * The SDK's getHistory()/peekSession() return only role and content: no
+ * timestamps and, for tool rows, `tool` as an object (rendered as
+ * "[object Object]"). The persisted session snapshot still has per-message
+ * timestamps and the tool names, so index it and attach those fields to the
+ * rows the daemon returned. Missing matches simply leave the row as is.
+ * ------------------------------------------------------------------ */
+
+function toolName(value) {
+  if (!value) return '';
+  if (typeof value === 'string') return value;
+  return String(value.name || value.tool || value.tool_name || value.id || '');
+}
+
+function contentText(value) {
+  if (typeof value === 'string') return value;
+  if (Array.isArray(value)) {
+    return value
+      .filter((p) => p && p.type === 'text')
+      .map((p) => p.text || '')
+      .join('');
+  }
+  return value == null ? '' : JSON.stringify(value);
+}
+
+// The daemon renders reasoning in history as one or more "*<U+2063>thinking*"
+// segments with escaped backticks. This normalisation is only used to find
+// the matching snapshot row; it never changes what the UI displays.
+function normalizeHistoryText(value) {
+  return String(value ?? '')
+    .replace(/[\u200B-\u200F\u2060-\u2064\uFEFF]/g, '')
+    .replace(/\\`/g, '`')
+    .replace(/\\/g, '')
+    .replace(/\*/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function buildHistoryIndex(sessionId) {
+  const byContent = new Map();
+  const toolById = new Map();
+  const toolByContent = new Map();
+  let messages;
+  try {
+    const file = path.join(SESSIONS_DIR, `${sessionId}.json`);
+    const data = JSON.parse(fs.readFileSync(file, 'utf8'));
+    messages = Array.isArray(data.messages) ? data.messages : [];
+  } catch {
+    return { byContent, toolByContent };
+  }
+  const push = (map, key, value) => {
+    const list = map.get(key);
+    if (list) list.push(value);
+    else map.set(key, [value]);
+  };
+  for (const message of messages) {
+    if (!message) continue;
+    const timestamp = message.timestamp || '';
+    const parts = Array.isArray(message.content) ? message.content : [];
+    for (const part of parts) {
+      if (part?.type === 'tool_use' && part.id) toolById.set(part.id, part.name || 'tool');
+    }
+    const text = normalizeHistoryText(contentText(message.content));
+    const reasoning = normalizeHistoryText(
+      parts
+        .filter((p) => p?.type === 'reasoning')
+        .map((p) => p.text || '')
+        .join(''),
+    );
+    if (text) push(byContent, `${message.role}\u0000${text}`, { timestamp, usage: message.token_usage });
+    if (reasoning) {
+      push(byContent, `${message.role}\u0000${reasoning}`, { timestamp, usage: message.token_usage });
+    }
+    if (text && reasoning) {
+      push(byContent, `${message.role}\u0000${reasoning}\n${text}`, {
+        timestamp,
+        usage: message.token_usage,
+      });
+    }
+    for (const part of parts) {
+      if (part?.type !== 'tool_result') continue;
+      const name = toolById.get(part.tool_use_id) || toolName(part.name) || 'tool';
+      const result = normalizeHistoryText(contentText(part.content ?? part.text ?? ''));
+      if (!result) continue;
+      push(toolByContent, result, { name, timestamp, duration: message.tool_duration_ms });
+    }
+  }
+  return { byContent, toolByContent };
+}
+
+function enrichHistory(messages, sessionId) {
+  if (!Array.isArray(messages) || !messages.length) return messages;
+  const { byContent, toolByContent } = buildHistoryIndex(sessionId);
+  // The SDK history is the compacted view: walk it backwards so duplicate
+  // contents ("Продолжи" twice) line up with the newest snapshot entries.
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    const message = messages[i];
+    if (!message || typeof message !== 'object') continue;
+    if (message.tool && typeof message.tool === 'object') message.tool = toolName(message.tool);
+    const text = normalizeHistoryText(message.content);
+    if (message.role === 'tool') {
+      const hit = toolByContent.get(text)?.pop();
+      if (hit) {
+        if (!message.tool) message.tool = hit.name;
+        if (!message.timestamp) message.timestamp = hit.timestamp;
+        if (message.tool_duration_ms == null) message.tool_duration_ms = hit.duration;
+      }
+      continue;
+    }
+    if (text) {
+      const hit = byContent.get(`${message.role}\u0000${text}`)?.pop();
+      if (hit) {
+        if (!message.timestamp) message.timestamp = hit.timestamp;
+        if (!message.token_usage && hit.usage) message.token_usage = hit.usage;
+      }
+    }
+  }
+  return messages;
+}
+
 async function handleCommand(conn, msg) {
   const { id, cmd, args = {} } = msg;
   try {
@@ -737,18 +894,25 @@ async function handleCommand(conn, msg) {
             await fresh.close();
           }
           await conn.attach(s.session_id);
+          await anchorSession(s.session_id);
         } else {
           s = await (await conn.getClient()).createSession(cwd);
           conn.attached = s.session_id;
           conn.watch(s.session_id);
+          await anchorSession(s.session_id);
         }
         result = s;
         wsSend(conn.ws, { type: 'sessions', sessions: await listSessionsOf(conn) });
         break;
       }
-      case 'attach':
-        result = await conn.attach(requireSessionId(args.sessionId));
+      case 'attach': {
+        const sid = requireSessionId(args.sessionId);
+        result = await conn.attach(sid);
+        // Anchor after the tab attached: if the tab disappears right now the
+        // turn must keep running on the server.
+        await anchorSession(sid);
         break;
+      }
       case 'detach': {
         const sid = requireSessionId(args.sessionId);
         const c = await conn.getClient();
@@ -763,21 +927,21 @@ async function handleCommand(conn, msg) {
         const c = await conn.getClient();
         try {
           await conn.ensure(sid);
-          result = await c.getHistory(sid);
+          result = enrichHistory(await c.getHistory(sid), sid);
         } catch (e) {
           const message = String(e?.message || e);
           // A live turn keeps the runtime owner, so a cold attach can be
           // refused. The persisted transcript is still readable and lets the
           // panel keep the chat visible while it retries the attachment.
           if (!/runtime owner|not attached|connection closed/i.test(message)) throw e;
-          result = await c.peekSession(sid, 5000);
+          result = enrichHistory(await c.peekSession(sid, 5000), sid);
         }
         break;
       }
       case 'peek_history': {
         const sid = requireSessionId(args.sessionId);
         const c = await conn.getClient();
-        result = await c.peekSession(sid, 5000);
+        result = enrichHistory(await c.peekSession(sid, 5000), sid);
         break;
       }
       case 'send': {
@@ -785,8 +949,16 @@ async function handleCommand(conn, msg) {
         const content = String(args.content ?? '');
         if (!content.trim()) throw new Error('empty message');
         if (content.length > MAX_MESSAGE_CHARS) throw new Error('message too large');
+        // Anchor first: the tab may close the moment the turn starts.
+        await anchorSession(sid);
         await conn.ensure(sid);
-        result = await (await conn.getClient()).sendMessage(sid, content, { waitForAccept: false });
+        // Wait for the daemon to accept the message before answering the tab:
+        // with waitForAccept:false a tab that closes right after send could
+        // lose the request before the daemon reads it.
+        result = await (await conn.getClient()).sendMessage(sid, content, {
+          waitForAccept: true,
+          acceptTimeoutMs: 15000,
+        });
         break;
       }
       case 'cancel': {
@@ -903,6 +1075,7 @@ async function handleCommand(conn, msg) {
       case 'delete': {
         const sid = requireSessionId(args.sessionId);
         const c = await conn.getClient();
+        await releaseAnchor(sid);
         try {
           await c.detachSession(sid);
         } catch {
@@ -1050,7 +1223,10 @@ wss.on('connection', (ws) => {
     if (!msg || msg.id === undefined || typeof msg.cmd !== 'string') return;
     wsSend(ws, await handleCommand(conn, msg));
   });
-  ws.on('close', () => conn.close());
+  ws.on('close', (code, reason) => {
+    console.error(`ws closed code=${code}${reason?.length ? ` reason=${reason.toString()}` : ''}`);
+    conn.close();
+  });
   ws.on('error', () => conn.close());
 
   const heartbeat = setInterval(() => {

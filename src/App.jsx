@@ -72,6 +72,28 @@ function formatTokens(value) {
   return String(Math.round(n));
 }
 
+function formatTimestamp(value) {
+  if (!value) return '';
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return '';
+  return new Intl.DateTimeFormat('ru-RU', {
+    day: '2-digit',
+    month: '2-digit',
+    year: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+  }).format(date);
+}
+
+// History tool rows carry `tool` as an object on some daemon versions, which
+// rendered as "[object Object]". Accept a string, {name}, or anything else.
+function toolLabel(value) {
+  if (!value) return '';
+  if (typeof value === 'string') return value;
+  return String(value.name || value.tool || value.tool_name || '');
+}
+
 function isAnthropicProvider(provider) {
   return /anthropic|claude/i.test(String(provider || ''));
 }
@@ -1026,7 +1048,14 @@ export default function App() {
             if (d.text.trim() || d.reasoning.trim() || d.tools.length) {
               setHistory((h) => [
                 ...h,
-                { role: 'assistant', content: d.text, reasoning: d.reasoning, tools: d.tools, usage: d.usage },
+                {
+                  role: 'assistant',
+                  content: d.text,
+                  reasoning: d.reasoning,
+                  tools: d.tools,
+                  usage: d.usage,
+                  timestamp: new Date().toISOString(),
+                },
               ]);
             }
             return emptyDraft();
@@ -1112,7 +1141,7 @@ export default function App() {
     setInput('');
     stickRef.current = true;
     setModelBusy(true);
-    setHistory((h) => [...h, { role: 'user', content: text, _tmp: temp }]);
+    setHistory((h) => [...h, { role: 'user', content: text, _tmp: temp, timestamp: new Date().toISOString() }]);
     setDraft(emptyDraft());
     try {
       // 60 s: the bridge may have to re-attach a session after a daemon
@@ -1373,13 +1402,19 @@ export default function App() {
               }}
               className={`msg ${m.role}${flashIndex === i ? ' flash' : ''}`}
             >
-              <div className="role">{m.role === 'user' ? 'вы' : m.role === 'assistant' ? 'агент' : m.role}</div>
+              <div className="role">
+                {m.role === 'user' ? 'вы' : m.role === 'assistant' ? 'агент' : 'инструмент'}
+                {m.role === 'tool' && toolLabel(m.tool) ? ` · ${toolLabel(m.tool)}` : ''}
+                {m.timestamp ? <span className="msg-time">{formatTimestamp(m.timestamp)}</span> : null}
+              </div>
               <div className="content">
                 {m.role === 'tool' ? (
                   <details className="tool-result">
                     <summary>
-                      {m.tool ? `${m.tool}: ` : ''}вывод инструмента ·{' '}
-                      {String(m.content ?? '').length.toLocaleString()} симв.
+                      вывод инструмента · {String(m.content ?? '').length.toLocaleString()} симв.
+                      {m.tool_duration_ms
+                        ? ` · ${(Number(m.tool_duration_ms) / 1000).toFixed(2)} с`
+                        : ''}
                     </summary>
                     <pre>{String(m.content ?? '').slice(0, 2000)}</pre>
                   </details>
