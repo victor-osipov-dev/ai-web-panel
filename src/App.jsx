@@ -761,13 +761,31 @@ export default function App() {
       }
       stickRef.current = true;
 
+      const loadPeek = async () => {
+        try {
+          const h = await call('peek_history', { sessionId: id }, 8000);
+          if (token !== openSeq.current) return;
+          const messages = Array.isArray(h) ? h : h?.messages || [];
+          if (messages.length) {
+            setHistory(messages);
+            const usage = lastHistoryUsage(messages, providerRef.current);
+            if (usage) setContextUsage(usage);
+          }
+        } catch {
+          /* keep whatever is already on screen */
+        }
+      };
+      // Show the persisted transcript immediately; attaching can be blocked
+      // while another connection owns the live session.
+      void loadPeek();
+
       const retry = (attempt) => {
         if (token !== openSeq.current || activeRef.current !== id) return;
         const delay = attempt < 4 ? 500 * 2 ** attempt : 5000;
         attachTimer.current = setTimeout(async () => {
           if (token !== openSeq.current || activeRef.current !== id) return;
           try {
-            const info = await call('attach', { sessionId: id });
+            const info = await call('attach', { sessionId: id }, 6000);
             if (token !== openSeq.current) return;
             setModelBusy(isBusyStatus(info?.status));
             storeSavedSession(id);
@@ -783,7 +801,7 @@ export default function App() {
       };
 
       try {
-        const info = await call('attach', { sessionId: id });
+        const info = await call('attach', { sessionId: id }, 6000);
         if (token !== openSeq.current) return;
         setModelBusy(isBusyStatus(info?.status));
         storeSavedSession(id);
@@ -794,21 +812,8 @@ export default function App() {
         const message = String(e?.message || e);
         setNotice(message);
         if (isTransientAttachError(message)) {
-          // The session is busy in another connection. Read the persisted
-          // transcript without attaching, then keep retrying in the
-          // background instead of dropping the user out of the session.
-          try {
-            const h = await call('peek_history', { sessionId: id });
-            if (token !== openSeq.current) return;
-            const messages = Array.isArray(h) ? h : h?.messages || [];
-            if (messages.length) {
-              setHistory(messages);
-              const usage = lastHistoryUsage(messages, providerRef.current);
-              if (usage) setContextUsage(usage);
-            }
-          } catch {
-            /* keep whatever is already on screen */
-          }
+          // The session is busy in another connection. The peek above already
+          // restored the transcript; keep retrying the live attachment.
           retry(0);
         } else {
           // Deleted session or the daemon is unreachable.
